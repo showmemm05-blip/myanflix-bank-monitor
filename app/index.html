@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MyanFlix Bank Monitor</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./renderer.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8m-4-3v3M6 11h3l2-3 2 6 2-3h3"/></svg>
+        </span>
+        <div><p>MyanFlix</p><h1>Bank Monitor</h1></div>
+      </div>
+      <div class="top-actions">
+        <button class="btn" id="monitor-toggle">Pause monitoring</button>
+        <button class="btn" id="settings">Settings</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell workspace">
+    <section aria-label="Connections" class="connections">
+      <article class="connection">
+        <div class="stat-icon phone-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18.5h2"/></svg>
+        </div>
+        <div><h2>Samsung phones</h2><p class="connection-status" id="phone-status">Checking USB</p><p class="secondary" id="account-status">No accounts paired</p><button type="button" class="text-button" id="manage-phones">Manage phones</button></div>
+      </article>
+      <article class="connection">
+        <div class="stat-icon sync-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 7h13l-3-3m3 3-3 3m2 7H5l3-3m-3 3 3 3"/></svg>
+        </div>
+        <div><h2>MyanFlix sync</h2><p class="connection-status" id="server-status">Checking connection</p><button type="button" class="text-button" id="sync-now">Sync now</button></div>
+      </article>
+      <article class="connection">
+        <div class="stat-icon tap-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>
+        </div>
+        <div><h2>Five-minute tap</h2><p class="connection-status" id="tap-status">Off</p><button type="button" class="text-button" id="tap-settings">Set up tap</button></div>
+      </article>
+    </section>
+
+    <aside class="setup-card" id="setup-card" hidden>
+      <div>
+        <h2>Connect and pair KPay phones</h2>
+        <p>Connect each Samsung by USB and approve USB debugging. Choose its receiving account in Settings.</p>
+      </div>
+      <button class="btn primary" id="setup-button">Open setup</button>
+    </aside>
+
+    <section aria-labelledby="payments-title" class="payments">
+      <div class="payments-heading">
+        <div><h2 id="payments-title">Incoming payments</h2><p id="payment-count" class="secondary">0 payments tracked</p></div>
+        <div class="payment-actions">
+          <button class="btn" id="import">Paste receipts</button>
+          <button class="btn primary" id="capture">Read phone receipt</button>
+        </div>
+      </div>
+      <div class="table-tools">
+        <nav class="filters" aria-label="Payment status">
+          <button class="filter chosen" data-filter="all">All <span id="count-all">0</span></button>
+          <button class="filter" data-filter="review">Needs attention <span id="count-review">0</span></button>
+          <button class="filter" data-filter="queue">Queued <span id="count-queue">0</span></button>
+          <button class="filter" data-filter="matched">Matched <span id="count-matched">0</span></button>
+        </nav>
+        <div class="table-inputs">
+          <select id="account-filter" aria-label="Filter payments by receiving account"><option value="">All receiving accounts</option></select>
+          <input type="search" id="search" placeholder="Search Txn ID or sender" aria-label="Search payments">
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Bank time <small>Yangon</small></th><th scope="col">Txn ID</th><th scope="col">Receiving account</th><th scope="col">Sender</th><th scope="col" class="money">Amount</th><th scope="col">Bank Match</th><th scope="col"><span class="visually-hidden">View payment</span></th></tr></thead>
+          <tbody id="payment-rows"></tbody>
+        </table>
+        <div id="empty" class="empty">
+          <div class="empty-icon" aria-hidden="true">
+            <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8l3-4h10l3 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8Zm0 5h4l2 3h4l2-3h4"/></svg>
+          </div>
+          <h3 id="empty-title">No payments yet</h3><p id="empty-copy">KPay payment alerts will appear here when the phone is connected.</p>
+        </div>
+      </div>
+      <div id="paging" class="paging" hidden>
+        <button class="btn" id="previous">Previous</button><span class="secondary" id="page-label"></span><button class="btn" id="next">Next</button>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="settings-dialog">
+    <div class="dialog-head"><h2>Setup &amp; settings</h2><button class="close" data-close aria-label="Close settings">×</button></div>
+    <section class="dialog-section">
+      <h3>MyanFlix connection</h3>
+      <form id="server-form">
+        <label>API address <input name="baseUrl" type="url" required></label>
+        <label>Bank Monitor token <input name="token" type="password" autocomplete="off"></label>
+        <div class="dialog-actions"><button class="btn primary" type="submit">Connect</button></div>
+      </form>
+    </section>
+    <section class="dialog-section">
+      <h3>Samsung phones</h3>
+      <p>Enable USB debugging on each phone and accept its prompt. Keep KPay payment notifications enabled.</p>
+      <ul class="device-list" id="phone-list" aria-label="USB phone status"></ul>
+      <form id="phone-name-form" hidden>
+        <label>Phone name (optional) <input name="phoneName" type="text" maxlength="60" placeholder="e.g. Front desk"></label>
+        <p id="phone-name-note" class="secondary"></p>
+        <div class="dialog-actions">
+          <button class="btn" id="cancel-phone-name" type="button">Cancel</button>
+          <button class="btn primary" type="submit">Save name</button>
+        </div>
+      </form>
+      <form id="pair-form">
+        <label>USB phone <select name="phoneSerial" required></select></label>
+        <label>KPay receiving account <select name="account" required></select></label>
+        <p id="account-refresh-status" class="secondary" role="status" hidden></p>
+        <div class="dialog-actions">
+          <button class="btn" id="refresh-accounts" type="button">Refresh accounts</button>
+          <button class="btn primary" type="submit">Pair connected phone</button>
+        </div>
+      </form>
+    </section>
+  </dialog>
+
+  <dialog id="tap-dialog">
+    <div class="dialog-head"><h2>Five-minute tap</h2><button class="close" data-close aria-label="Close tap settings">×</button></div>
+    <section class="dialog-section">
+      <label>Phone to keep awake <select id="tap-phone"></select></label>
+      <p id="tap-phone-status" class="secondary"></p>
+      <ol><li>Set the Samsung screen timeout to 10 minutes.</li><li>Unlock the phone and open KPay’s transaction history.</li><li>Load the preview and select a blank spot away from controls.</li></ol>
+      <div class="tap-preview" id="tap-preview" hidden><button class="phone-preview" id="tap-image-button" aria-label="Choose a blank spot on this screen" disabled><img id="tap-image" alt="KPay transaction history preview"><span id="tap-marker" hidden></span></button></div>
+      <p id="tap-selection" class="secondary" aria-live="polite"></p>
+      <div class="dialog-actions">
+        <button class="btn" id="refresh-preview">Load phone preview</button>
+        <button class="btn" id="stop-tap">Stop tap</button>
+        <button class="btn primary" id="start-tap" disabled>Start five-minute tap</button>
+      </div>
+    </section>
+  </dialog>
+
+  <dialog id="import-dialog">
+    <div class="dialog-head"><h2>Paste KPay receipts</h2><button class="close" data-close aria-label="Close import">×</button></div>
+    <form id="import-form" class="dialog-section">
+      <label>Receiving account for these receipts <select name="phoneSerial" required></select></label>
+      <label>Separate receipts with a blank line.
+        <textarea name="receipts" required rows="10" placeholder="You received 25,000 MMK&#10;Txn ID: 1234567890&#10;2026-11-30 09:15:00&#10;Sender name: …&#10;Sender phone: …"></textarea>
+      </label>
+      <div class="dialog-actions"><button class="btn primary" type="submit">Add payments</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="payment-dialog">
+    <div class="dialog-head"><h2 id="detail-title">Payment details</h2><button class="close" data-close aria-label="Close payment">×</button></div>
+    <div class="dialog-section" id="payment-detail"></div>
+  </dialog>
+
+  <dialog id="receipt-dialog">
+    <div class="dialog-head"><h2 id="receipt-title">Review receipt</h2><button class="close" data-close aria-label="Close receipt">×</button></div>
+    <div class="dialog-section">
+      <label id="receipt-phone-label">Phone with the receipt <select id="receipt-phone"></select></label>
+      <p id="receipt-note">Open the incoming receipt on the connected Samsung, then choose Read receipt.</p>
+      <div class="receipt-capture"><img id="receipt-image" alt="Incoming KPay receipt" hidden><div id="receipt-fields"></div></div>
+      <div class="dialog-actions"><button class="btn" id="read-receipt">Read receipt</button><button class="btn primary" id="save-receipt" disabled>Save receipt</button></div>
+    </div>
+  </dialog>
+  <p id="toast" role="status" class="toast" hidden></p>
+</body>
+</html>

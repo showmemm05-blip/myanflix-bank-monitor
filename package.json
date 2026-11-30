@@ -1,0 +1,25 @@
+{
+  "name": "myanflix-bank-monitor",
+  "productName": "MyanFlix Bank Monitor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "USB-connected KBZPay inbox and MyanFlix Bank Match desktop app",
+  "main": "app/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "test": "node --test test/*.test.cjs",
+    "start:local": "node tools/start-local.cjs",
+    "test:ui": "node --test test/electron-smoke.cjs"
+  },
+  "dependencies": {
+    "saxes": "^6.0.0"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "playwright": "^1.58.0"
+  },
+  "allowScripts": {
+    "electron@45.5.0": true
+  }
+}

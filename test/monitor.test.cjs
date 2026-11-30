@@ -1,0 +1,227 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { Ledger } = require('../app/ledger.cjs');
+const { digest, manualFields, parseReceipt } = require('../app/payments.cjs');
+const { baseUrlOf, ServerError } = require('../app/server.cjs');
+const { flush } = require('../app/sync.cjs');
+const { inspectHistory, checkPoint } = require('../app/phone.cjs');
+
+const account = {
+  phoneSerial: 'USB-SAMSUNG', paymentAccountId: '84c79ee2-026b-4218-8595-fc8c4aefcf06',
+  baseUrl: 'https://example.test/api', accountLabel: 'Test account',
+};
+const time = Date.parse('2026-11-30T02:45:00Z');
+const alert = (index, text = `You received 25,000 MMK\nTxn ID: KBZ${String(index).padStart(8, '0')}\n2026-11-30 09:15:00`) =>
+  ({ text, postedAt: time, id: digest('phone-alert', index) });
+
+function openLedger(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bank-monitor-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return new Ledger(dir);
+}
+
+test('initial notice and later receipt preserve Myanmar digits, timezone and leading zeros', () => {
+  const fields = parseReceipt('You received ၂၅,၀၀၀ MMK\nTxn ID: ၀၀၄၁၂၃၄၅၆\n30 Nov 2026 9:15 AM\nSender name: Test User\nSender account no: 0912345678');
+  assert.equal(fields.amount, 25000);
+  assert.equal(fields.txCode, '004123456');
+  assert.equal(fields.occurredAt, '2026-11-30T02:45:00.000Z');
+  assert.equal(fields.counterpartyAccount, '0912345678');
+  assert.equal(parseReceipt('You sent 1,000 MMK\nTxn ID: 101010'), null);
+  assert.equal(parseReceipt('You received a verification code'), null);
+  assert.throws(() => manualFields({ txCode: '00100203', amount: '9.01', bankTime: '2026-02-30T09:15' }));
+  assert.throws(() => baseUrlOf('http://example.test/api'));
+});
+
+test('a restart and replay keep all 235 burst payments once, sending 100 at a time', async t => {
+  let ledger = openLedger(t);
+  const alerts = Array.from({ length: 235 }, (_, i) => alert(i));
+  for (let i = 0; i < alerts.length; i += 100) {
+    const batch = alerts.slice(i, i + 100);
+    assert.equal(ledger.ingestAlerts(account, batch), batch.length);
+  }
+  ledger = new Ledger(ledger.directory);
+  ledger.ingestAlerts(account, [...alerts.slice(0, 30), { ...alerts[59], id: digest('new notification for same txn') }]);
+  assert.equal(ledger.state.rows.length, 235);
+  const calls = [];
+  const fake = {
+    baseUrl: account.baseUrl,
+    async match(rows) {
+      calls.push(rows.length);
+      // API does not have to return results in request order.
+      return rows.toReversed().map(row => ({
+        idempotencyKey: row.key, outcome: 'matched', state: 'MATCHED',
+        transactionId: `test-${row.txCode}`,
+      }));
+    },
+  };
+  await flush(fake, ledger);
+  assert.deepEqual(calls, [100, 100, 35]);
+  assert.equal(ledger.state.rows.filter(row => row.status === 'matched').length, 235);
+  assert.ok(ledger.state.rows.every(row => row.transactionId === `test-${row.txCode}`));
+});
+
+test('partial, ambiguous, rejected and retryable payments survive together', async t => {
+  const ledger = openLedger(t);
+  ledger.ingestAlerts(account, [alert(1), alert(2), alert(3), alert(4), alert(5, 'You received 25,000 MMK')]);
+  const ids = new Map(ledger.state.rows.map(row => [row.txCode, row.id]));
+  const fake = {
+    baseUrl: account.baseUrl,
+    async match(rows) {
+      return rows.map(row => {
+        const suffix = row.txCode.at(-1);
+        const outcome = { 1: 'matched', 2: 'ambiguous', 3: 'rejected', 4: 'error' }[suffix];
+        return { idempotencyKey: row.key, outcome, transactionId: /^[12]$/.test(suffix) ? suffix : undefined };
+      });
+    },
+  };
+  await flush(fake, ledger);
+  assert.deepEqual(ledger.state.rows.map(row => row.status), ['matched', 'ambiguous', 'rejected', 'queued', 'needs-receipt']);
+  const waiting = ledger.state.rows[4];
+  assert.ok(ledger.state.rows[3].nextAttempt > Date.now());
+  assert.throws(() => ledger.complete(waiting.id, { amount: 1, txCode: 'KBZ00000005' }), /amount differs/);
+  const existing = ledger.complete(waiting.id, {
+    txCode: 'KBZ00000001', amount: 25000, occurredAt: new Date(time).toISOString(), counterpartyAccount: '0912345678',
+  });
+  assert.equal(existing, ids.get('KBZ00000001'));
+  assert.equal(ledger.state.rows.length, 4);
+  assert.equal(ledger.state.rows[0].detailsPending, true);
+  assert.equal(ledger.state.rows[0].counterpartyAccount, '0912345678');
+});
+
+test('one bad event in a rejected batch does not block the other payments', async t => {
+  const ledger = openLedger(t);
+  ledger.ingestAlerts(account, [alert(1), alert(2), alert(3)]);
+  await flush({
+    baseUrl: account.baseUrl,
+    async match(rows) {
+      if (rows.some(row => row.txCode.endsWith('2'))) throw new ServerError('Invalid receipt', 400);
+      return rows.map(row => ({ idempotencyKey: row.key, transactionId: row.id, outcome: 'stored_unmatched' }));
+    },
+  }, ledger);
+  assert.deepEqual(ledger.state.rows.map(row => row.status), ['stored', 'rejected', 'stored']);
+});
+
+test('conflicting details for the same full code stay visible without a second submission', t => {
+  const ledger = openLedger(t);
+  ledger.ingestAlerts(account, [
+    alert(1), alert(2, 'You received 40,000 MMK\nTxn ID: KBZ00000001\n2026-11-30 09:15:00'),
+    alert(3, 'You received 40,000 MMK\nTxn ID: KBZ00000001\n2026-11-30 09:15:00'),
+  ]);
+  assert.deepEqual(ledger.state.rows.map(row => row.status), ['queued', 'needs-receipt']);
+  assert.ok(!ledger.state.rows[1].key);
+});
+
+test('tap target must be outside controls on an identified KPay history screen', () => {
+  const node = attrs => `<node package="com.kbzbank.kpaycustomer" ${attrs}/>`;
+  const xml = `<hierarchy rotation="0">${node('bounds="[0,0][1080,2200]"')}
+    ${node('bounds="[70,80][600,150]" text="Transaction History"')}
+    ${node('bounds="[0,250][1080,480]" clickable="true" text="Receipt"')}</hierarchy>`;
+  const history = inspectHistory(xml, 'test');
+  checkPoint(history, 800, 800);
+  assert.throws(() => checkPoint(history, 200, 470), /blank spot/);
+  assert.throws(() => inspectHistory(xml.replace('Transaction History', 'Home'), 'test'), /transaction history/);
+  assert.throws(() => inspectHistory(xml.replace('Receipt', 'Confirm'), 'test'), /transaction history/);
+  assert.notEqual(history.signature, inspectHistory(xml.replace('1080,480', '1080,500'), 'test').signature);
+});
+
+test('desktop notification capture keeps an entire burst and ignores unrelated notifications', t => {
+  const { notificationDump } = require('./android-notification-fixture.cjs');
+  const { parseNotifications } = require('../app/notifications.cjs');
+  const ledger = openLedger(t);
+  const complete = Array.from({ length: 120 }, (_, index) => ({
+    id: index,
+    text: 'Payment received',
+    bigText: alert(index).text,
+    time,
+  }));
+  const dump = notificationDump(...complete,
+    { id: 301, text: 'You received 8,000 MMK', time },
+    { id: 302, text: 'You received 9,000 MMK', packageName: 'com.example.other' },
+    { id: 303, text: 'You received a verification code' },
+    { id: 304, text: 'You sent 10,000 MMK' },
+    { id: 305, text: 'Hidden', redacted: true },
+  );
+  const captured = parseNotifications(dump, time);
+  assert.equal(captured.events.length, 121);
+  assert.equal(captured.hidden, 1);
+  assert.equal(ledger.ingestAlerts({ phoneSerial: account.phoneSerial }, captured.events), 121);
+  assert.equal(ledger.state.rows.filter(row => row.status === 'unassigned').length, 121);
+  assert.equal(ledger.ingestAlerts({ phoneSerial: account.phoneSerial }, parseNotifications(dump, time + 1000).events), 0);
+
+  ledger.pairAccount(account);
+  assert.equal(ledger.state.rows.filter(row => row.status === 'queued').length, 120);
+  assert.equal(ledger.state.rows.filter(row => row.status === 'needs-receipt').length, 1);
+  assert.equal(ledger.ingestAlerts(account, captured.events), 0);
+  assert.ok(ledger.state.rows.every(row => row.paymentAccountId === account.paymentAccountId));
+  assert.throws(() => parseNotifications('Permission Denial: cannot dump notification'));
+});
+
+test('grouped KPay notifications keep multiple equal amounts without readding a child', t => {
+  const { notificationDump } = require('./android-notification-fixture.cjs');
+  const { parseNotifications } = require('../app/notifications.cjs');
+  const text = 'You received 5,000 MMK';
+  const summary = { id: 2, flags: 'GROUP_SUMMARY', textLines: [text, text] };
+  const ledger = openLedger(t);
+  ledger.ingestAlerts(account, parseNotifications(notificationDump({
+    id: 1, text, time,
+  }, summary)).events);
+  assert.equal(ledger.state.rows.length, 2);
+  ledger.ingestAlerts(account, parseNotifications(notificationDump({
+    ...summary, time: time + 1000,
+  })).events);
+  assert.equal(ledger.state.rows.length, 2);
+  assert.ok(ledger.state.rows.every(row => row.status === 'needs-receipt'));
+});
+
+test('helper-free tap guard only accepts an awake, unlocked current Android user', () => {
+  const { screenUnlocked } = require('../app/phone.cjs');
+  assert.equal(screenUnlocked('mWakefulness=Awake', ' User "Owner" (id=0, flags=0x1) (current): deviceLocked=0', ''), true);
+  assert.equal(screenUnlocked('mWakefulness=Awake', ' User "Owner" (current): deviceLocked=1\n User "Work": deviceLocked=0', ''), false);
+  assert.equal(screenUnlocked('mWakefulness=Asleep', ' User "Owner" (current): deviceLocked=0', ''), false);
+  assert.equal(screenUnlocked('mWakefulness=Awake', ' User "Owner" (current): deviceLocked=0', 'isStatusBarKeyguard=true'), false);
+});
+
+test('USB discovery returns separate phones and ignores network devices and emulators', () => {
+  const { parseUsbPhones } = require('../app/phone.cjs');
+  const output = [
+    'List of devices attached',
+    'SAMSUNG-A device usb:34668544X model:SM_A175F transport_id:2',
+    'SAMSUNG-B unauthorized usb:34668560X transport_id:3',
+    'SAMSUNG-C offline usb:34668562X transport_id:4',
+    'emulator-5554 device model:Android_SDK transport_id:5',
+    '192.168.0.7:5555 device model:SM_A175F transport_id:6',
+  ].join('\n');
+  assert.deepEqual(parseUsbPhones(output).map(device => [device.serial, device.state, device.transportId]), [
+    ['SAMSUNG-A', 'device', '2'],
+    ['SAMSUNG-B', 'unauthorized', '3'],
+    ['SAMSUNG-C', 'offline', '4'],
+  ]);
+});
+
+test('an existing desktop pairing migrates and adding a second keeps both accounts separate', t => {
+  const original = openLedger(t);
+  const legacy = structuredClone(original.state);
+  delete legacy.settings.pairings;
+  legacy.settings.account = account;
+  fs.writeFileSync(original.file, JSON.stringify(legacy));
+  const ledger = new Ledger(original.directory);
+  assert.deepEqual(ledger.pairingFor(account.phoneSerial), account);
+
+  const second = { ...account, phoneSerial: 'OTHER-SAMSUNG', paymentAccountId: 'f86e2fbf-f456-4bc7-8aa2-bbe295c1713b' };
+  ledger.setPhoneName(account.phoneSerial, '  Front desk  ');
+  ledger.setPhoneName(second.phoneSerial, 'Backup phone');
+  ledger.setPhoneName(second.phoneSerial, '');
+  ledger.ingestAlerts({ phoneSerial: second.phoneSerial }, [alert(1)]);
+  ledger.ingestAlerts(account, [alert(1)]);
+  ledger.pairAccount(second);
+  const restored = new Ledger(original.directory);
+  assert.deepEqual(restored.state.settings.pairings, [account, second]);
+  assert.equal(restored.phoneNameFor(account.phoneSerial), 'Front desk');
+  assert.equal(restored.phoneNameFor(second.phoneSerial), undefined);
+  assert.equal(restored.state.rows.length, 2);
+  assert.notEqual(restored.state.rows[0].key, restored.state.rows[1].key);
+  assert.deepEqual(new Set(restored.state.rows.map(row => row.paymentAccountId)), new Set([account.paymentAccountId, second.paymentAccountId]));
+});
