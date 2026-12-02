@@ -17,7 +17,7 @@ The local launcher reads the Bank Monitor token from the adjacent backend's `.en
 
 1. Sign in to the intended KPay account on each phone. Enable USB debugging, connect each phone using a USB data cable, and accept the debugging prompt. The desktop uses Android Platform Tools on the computer.
 2. In **Manage phones**, select the **USB phone** and its **KPay receiving account**, then choose **Pair connected phone**. Repeat for each phone. Alerts wait in the queue until their source phone is paired.
-3. Keep KPay payment notifications enabled and leave them visible in the notification shade until the desktop has picked them up. Reconnecting a phone resumes capture for its saved account.
+3. Keep KPay payment notifications enabled and leave each phone unlocked on KPay’s **History** screen. Bank Monitor reads incoming alerts, opens matching receipts, and queues their screenshots for MyanFlix. Reconnecting a phone resumes capture for its saved account.
 4. To use the optional five-minute tap, set the selected phone's display timeout to 10 minutes and open KPay transaction history. In **Set up tap**, select that phone, load the preview, and select a blank spot. Enable the tap for each phone separately.
 
 ## Payments

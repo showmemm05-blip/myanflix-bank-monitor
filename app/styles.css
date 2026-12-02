@@ -55,6 +55,24 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .connection-status.good { color: #17675d; }
 .secondary { color: var(--muted); font-size: 12px; line-height: 1.5; }
 .connection .secondary, .connection .text-button { margin-top: 4px; }
+.dashboard-phones {
+  grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 235px), 1fr));
+  gap: 8px; margin: 0; padding: 0; list-style: none;
+}
+.dashboard-phone {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px;
+  padding: 9px 11px; background: var(--white); border: 1px solid var(--line); border-radius: 8px;
+}
+.dashboard-phone-details { display: grid; overflow-wrap: anywhere; }
+.dashboard-phone-details strong { font-size: 13px; }
+.usb-badge {
+  display: inline-flex; align-items: center; gap: 5px; border-radius: 5px; padding: 3px 6px;
+  background: #eef2f5; color: #455b6b; font-size: 11px; line-height: 1.35; font-weight: 650;
+}
+.usb-badge::before { content: ''; width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: currentColor; }
+.usb-badge[data-state="device"] { background: #e1f3eb; color: #175b47; }
+.usb-badge[data-state="disconnected"] { background: #fce9e8; color: #8a322b; }
+.usb-badge[data-state="offline"], .usb-badge[data-state="unauthorized"] { background: #fff1d7; color: #754c10; }
 .text-button { border: 0; background: transparent; padding: 0; font-size: 12px; font-weight: 650; color: var(--primary); }
 .text-button:hover:not(:disabled) { text-decoration: underline; }
 .setup-card {

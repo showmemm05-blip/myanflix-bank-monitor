@@ -43,6 +43,7 @@
         </div>
         <div><h2>Five-minute tap</h2><p class="connection-status" id="tap-status">Off</p><button type="button" class="text-button" id="tap-settings">Set up tap</button></div>
       </article>
+      <ul id="dashboard-phones" class="dashboard-phones" aria-label="Phone connections" aria-live="polite" hidden></ul>
     </section>
 
     <aside class="setup-card" id="setup-card" hidden>
@@ -103,7 +104,7 @@
     </section>
     <section class="dialog-section">
       <h3>Samsung phones</h3>
-      <p>Enable USB debugging on each phone and accept its prompt. Keep KPay payment notifications enabled.</p>
+      <p>Enable USB debugging and KPay payment notifications. Leave each paired phone unlocked on KPay’s History screen for automatic receipt screenshots.</p>
       <ul class="device-list" id="phone-list" aria-label="USB phone status"></ul>
       <form id="phone-name-form" hidden>
         <label>Phone name (optional) <input name="phoneName" type="text" maxlength="60" placeholder="e.g. Front desk"></label>

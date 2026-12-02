@@ -20,6 +20,7 @@ let preview;
 let point;
 let toastTimer;
 let renderedPhones;
+let renderedDashboardPhones;
 let refreshingAccounts = false;
 let lastAccountRefresh = 0;
 let editingPhone;
@@ -88,17 +89,49 @@ function tapLabel(tap) {
     : tap?.label ?? 'Off';
 }
 
+const phoneConnectionLabels = {
+  device: 'Connected',
+  disconnected: 'Disconnected',
+  unauthorized: 'Allow USB debugging',
+  unknown: 'Status unavailable',
+};
+
+function renderDashboardPhones() {
+  const phones = data.phones.toSorted((left, right) => left.serial.localeCompare(right.serial));
+  const signature = JSON.stringify(phones.map(device => [
+    device.serial, device.name, device.model, device.state, device.pairing?.accountLabel,
+  ]));
+  if (signature === renderedDashboardPhones) return;
+  renderedDashboardPhones = signature;
+
+  const list = $('dashboard-phones');
+  list.hidden = phones.length === 0;
+  list.replaceChildren(...phones.map(device => {
+    const item = element('li', undefined, 'dashboard-phone');
+    const details = element('div', undefined, 'dashboard-phone-details');
+    details.append(element('strong', device.name || phoneName(device)));
+    details.append(element('span', device.pairing?.accountLabel ?? 'Awaiting pairing', 'secondary'));
+    const status = element('span', phoneConnectionLabels[device.state] ?? 'Offline', 'usb-badge');
+    status.dataset.state = device.state;
+    item.append(details, status);
+    return item;
+  }));
+}
+
 function render() {
   $('monitor-toggle').textContent = data.monitoring ? 'Pause monitoring' : 'Resume monitoring';
   const connected = data.phones.filter(device => device.state === 'device');
   const paired = connected.filter(device => device.pairing);
   const connectedCount = connected.length;
   const usbLabel = connectedCount ? `${connectedCount} phone${connectedCount === 1 ? '' : 's'} connected`
-    : data.phones.find(device => device.state === 'unauthorized')?.label ?? data.usbStatus;
-  $('phone-status').textContent = data.monitoring ? usbLabel : 'Monitoring paused';
-  $('phone-status').classList.toggle('good', connectedCount > 0 && data.monitoring);
+    : data.phones.find(device => device.state === 'unauthorized')?.label ??
+      data.phones.find(device => device.state === 'offline')?.label ?? data.usbStatus;
+  $('phone-status').textContent = usbLabel;
+  $('phone-status').classList.toggle('good', connectedCount > 0);
   const pairedCount = data.pairings.length;
-  $('account-status').textContent = pairedCount ? `${pairedCount} phone${pairedCount === 1 ? '' : 's'} paired` : 'No accounts paired';
+  const accountLabel = pairedCount ? `${pairedCount} phone${pairedCount === 1 ? '' : 's'} paired` : 'No accounts paired';
+  $('account-status').textContent = data.monitoring ? accountLabel : `${accountLabel} · Monitoring paused`;
+  renderDashboardPhones();
   $('server-status').textContent = data.syncing ? 'Syncing payments' : data.serverStatus;
   $('server-status').classList.toggle('good', data.serverStatus === 'Connected');
   $('sync-now').disabled = data.syncing || !data.tokenSaved;
