@@ -79,6 +79,23 @@ class Server {
     return body.results;
   }
 
+  async statuses(rows) {
+    const transactions = rows.map(row => ({ transactionId: row.transactionId, idempotencyKey: row.key }));
+    let body;
+    try {
+      body = await this.request('/status', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transactions }),
+      }, 8_000);
+    } catch (error) {
+      // Older MyanFlix servers can still accept payments and screenshots.
+      if (error instanceof ServerError && error.status === 404) return [];
+      throw error;
+    }
+    if (!Array.isArray(body?.results)) throw new Error('Could not refresh deposit match statuses.');
+    return body.results;
+  }
+
   async upload(row, file) {
     if (!/^[a-f0-9-]{36}$/i.test(row.transactionId)) throw new Error('Invalid evidence destination.');
     const payload = new FormData();

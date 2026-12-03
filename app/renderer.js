@@ -16,8 +16,6 @@ let page = 0;
 let renderedRows;
 let selectedPayment;
 let receipt;
-let preview;
-let point;
 let toastTimer;
 let renderedPhones;
 let renderedDashboardPhones;
@@ -84,11 +82,6 @@ function fillOptions(control, options, placeholder, preferred) {
   if (choice !== control.value) control.value = options.some(([id]) => id === choice) ? choice : '';
 }
 
-function tapLabel(tap) {
-  return tap?.nextAt ? `On · next in ${Math.max(0, Math.ceil((tap.nextAt - Date.now()) / 60_000))} min`
-    : tap?.label ?? 'Off';
-}
-
 const phoneConnectionLabels = {
   device: 'Connected',
   disconnected: 'Disconnected',
@@ -99,7 +92,7 @@ const phoneConnectionLabels = {
 function renderDashboardPhones() {
   const phones = data.phones.toSorted((left, right) => left.serial.localeCompare(right.serial));
   const signature = JSON.stringify(phones.map(device => [
-    device.serial, device.name, device.model, device.state, device.pairing?.accountLabel,
+    device.serial, device.name, device.model, device.state, device.pairing?.accountLabel, device.receiptStatus, device.tap?.label,
   ]));
   if (signature === renderedDashboardPhones) return;
   renderedDashboardPhones = signature;
@@ -111,6 +104,8 @@ function renderDashboardPhones() {
     const details = element('div', undefined, 'dashboard-phone-details');
     details.append(element('strong', device.name || phoneName(device)));
     details.append(element('span', device.pairing?.accountLabel ?? 'Awaiting pairing', 'secondary'));
+    if (device.receiptStatus) details.append(element('span', device.receiptStatus, 'secondary'));
+    if (device.tap?.label) details.append(element('span', device.tap.label, 'secondary'));
     const status = element('span', phoneConnectionLabels[device.state] ?? 'Offline', 'usb-badge');
     status.dataset.state = device.state;
     item.append(details, status);
@@ -135,14 +130,12 @@ function render() {
   $('server-status').textContent = data.syncing ? 'Syncing payments' : data.serverStatus;
   $('server-status').classList.toggle('good', data.serverStatus === 'Connected');
   $('sync-now').disabled = data.syncing || !data.tokenSaved;
-  const activeTaps = data.phones.filter(device => device.tap?.nextAt);
-  $('tap-status').textContent = activeTaps.length > 1 ? `On for ${activeTaps.length} phones`
-    : tapLabel(activeTaps[0]?.tap ?? data.phones.find(device => device.tap?.label.startsWith('Paused'))?.tap);
-  $('tap-status').classList.toggle('good', activeTaps.length > 0);
-  $('tap-settings').textContent = activeTaps.length ? 'Manage taps' : 'Set up tap';
+  const automaticTap = data.monitoring && paired.length > 0;
+  $('tap-status').textContent = automaticTap ? `Automatic on ${paired.length} phone${paired.length === 1 ? '' : 's'}`
+    : data.monitoring ? 'Waiting for a paired USB phone' : 'Monitoring paused';
+  $('tap-status').classList.toggle('good', automaticTap);
   $('setup-card').hidden = Boolean(pairedCount && paired.length === connectedCount);
   if ($('settings-dialog').open) renderSettingsPhones();
-  if ($('tap-dialog').open) renderTapControls();
   if ($('receipt-dialog').open) renderReceiptPhones();
   if ($('import-dialog').open) fillImportOptions();
   for (const button of document.querySelectorAll('[data-filter]')) {
@@ -440,28 +433,6 @@ function fillImportOptions() {
   fillOptions(control, options, 'Choose the receiving account', control.value || (options.length === 1 ? options[0][0] : ''));
 }
 
-function resetTapPreview() {
-  preview = undefined;
-  point = undefined;
-  $('tap-preview').hidden = true;
-  $('tap-image').removeAttribute('src');
-  $('tap-selection').textContent = '';
-}
-
-function renderTapControls() {
-  const picker = $('tap-phone');
-  const options = pairedPhoneOptions();
-  const currentTap = data.phones.find(device => device.tap?.nextAt)?.serial;
-  fillOptions(picker, options, 'Choose a paired phone', picker.value || currentTap || (options.length === 1 ? options[0][0] : ''));
-  const device = data.phones.find(item => item.serial === picker.value);
-  if (preview && preview.phoneSerial !== picker.value) resetTapPreview();
-  $('tap-phone-status').textContent = device ? `${device.label} · ${tapLabel(device.tap)}` : '';
-  const connected = device?.state === 'device';
-  $('refresh-preview').disabled = !connected || busyButtons.has($('refresh-preview'));
-  $('start-tap').disabled = !connected || !point || busyButtons.has($('start-tap'));
-  $('stop-tap').disabled = !device?.tap?.nextAt || busyButtons.has($('stop-tap'));
-}
-
 for (const close of document.querySelectorAll('[data-close]')) {
   close.addEventListener('click', () => close.closest('dialog').close());
 }
@@ -559,53 +530,6 @@ $('import-form').addEventListener('submit', event => {
     message('Payments saved to the queue.');
   });
 });
-$('tap-settings').addEventListener('click', () => {
-  resetTapPreview();
-  renderTapControls();
-  $('tap-dialog').showModal();
-});
-$('tap-phone').addEventListener('change', () => {
-  resetTapPreview();
-  renderTapControls();
-});
-$('refresh-preview').addEventListener('click', () => action($('refresh-preview'), async () => {
-  const phoneSerial = $('tap-phone').value;
-  const result = await api('preview-tap', phoneSerial);
-  if (!$('tap-dialog').open || phoneSerial !== $('tap-phone').value) return;
-  preview = { ...result, phoneSerial };
-  point = undefined;
-  $('tap-marker').hidden = true;
-  $('start-tap').disabled = true;
-  $('tap-image').src = preview.image;
-  $('tap-preview').hidden = false;
-  $('tap-image-button').disabled = false;
-  $('tap-selection').textContent = 'Select a blank area in the phone preview.';
-}));
-$('tap-image-button').addEventListener('click', event => {
-  if (!preview || !event.detail) return;
-  const rect = $('tap-image').getBoundingClientRect();
-  const x = (event.clientX - rect.left) / rect.width;
-  const y = (event.clientY - rect.top) / rect.height;
-  point = { id: preview.id, phoneSerial: preview.phoneSerial, x: Math.round(x * preview.width), y: Math.round(y * preview.height) };
-  const marker = $('tap-marker');
-  marker.style.left = `${x * 100}%`;
-  marker.style.top = `${y * 100}%`;
-  marker.hidden = false;
-  $('tap-selection').textContent = 'Spot selected. The monitor will check it before each tap.';
-  $('start-tap').disabled = false;
-});
-$('start-tap').addEventListener('click', () => action($('start-tap'), async () => {
-  if (!point) return;
-  await api('start-taps', point);
-  $('tap-dialog').close();
-  message('Five-minute tap enabled.');
-}));
-$('stop-tap').addEventListener('click', () => action($('stop-tap'), async () => {
-  await api('stop-taps', $('tap-phone').value);
-  $('tap-dialog').close();
-  message('Five-minute tap stopped.');
-}));
-
 async function refresh() {
   try {
     data = await api('snapshot');

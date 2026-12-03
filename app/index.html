@@ -41,7 +41,7 @@
         <div class="stat-icon tap-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>
         </div>
-        <div><h2>Five-minute tap</h2><p class="connection-status" id="tap-status">Off</p><button type="button" class="text-button" id="tap-settings">Set up tap</button></div>
+        <div><h2>Four-minute tap</h2><p class="connection-status" id="tap-status">Checking phones</p></div>
       </article>
       <ul id="dashboard-phones" class="dashboard-phones" aria-label="Phone connections" aria-live="polite" hidden></ul>
     </section>
@@ -104,7 +104,7 @@
     </section>
     <section class="dialog-section">
       <h3>Samsung phones</h3>
-      <p>Enable USB debugging and KPay payment notifications. Leave each paired phone unlocked on KPay’s History screen for automatic receipt screenshots.</p>
+      <p>Enable USB debugging and KPay payment notifications. Leave each paired phone unlocked and signed in. Bank Monitor opens KPay History when a receipt is ready to check.</p>
       <ul class="device-list" id="phone-list" aria-label="USB phone status"></ul>
       <form id="phone-name-form" hidden>
         <label>Phone name (optional) <input name="phoneName" type="text" maxlength="60" placeholder="e.g. Front desk"></label>
@@ -123,22 +123,6 @@
           <button class="btn primary" type="submit">Pair connected phone</button>
         </div>
       </form>
-    </section>
-  </dialog>
-
-  <dialog id="tap-dialog">
-    <div class="dialog-head"><h2>Five-minute tap</h2><button class="close" data-close aria-label="Close tap settings">×</button></div>
-    <section class="dialog-section">
-      <label>Phone to keep awake <select id="tap-phone"></select></label>
-      <p id="tap-phone-status" class="secondary"></p>
-      <ol><li>Set the Samsung screen timeout to 10 minutes.</li><li>Unlock the phone and open KPay’s transaction history.</li><li>Load the preview and select a blank spot away from controls.</li></ol>
-      <div class="tap-preview" id="tap-preview" hidden><button class="phone-preview" id="tap-image-button" aria-label="Choose a blank spot on this screen" disabled><img id="tap-image" alt="KPay transaction history preview"><span id="tap-marker" hidden></span></button></div>
-      <p id="tap-selection" class="secondary" aria-live="polite"></p>
-      <div class="dialog-actions">
-        <button class="btn" id="refresh-preview">Load phone preview</button>
-        <button class="btn" id="stop-tap">Stop tap</button>
-        <button class="btn primary" id="start-tap" disabled>Start five-minute tap</button>
-      </div>
     </section>
   </dialog>
 

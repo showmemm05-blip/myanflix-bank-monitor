@@ -2,12 +2,12 @@ const { KPAY } = require('../app/notifications.cjs');
 const timestamp = Date.parse('2026-11-30T02:45:00Z');
 
 function notificationRecord({
-  id, text, bigText, textLines, packageName = KPAY, flags = 'AUTO_CANCEL', time = timestamp,
+  id, text, title = 'KBZPay', bigText, textLines, packageName = KPAY, flags = 'AUTO_CANCEL', time = timestamp,
   publicText, redacted = false,
 }) {
   const key = `0|${packageName}|${id}|null|10244`;
   const extra = [
-    '            android.title=String (KBZPay)',
+    `            android.title=String (${title})`,
     text && (redacted ? '            android.text=String [length=48]' : `            android.text=String (${text})`),
     bigText && `            android.bigText=String (${bigText})`,
     textLines && `            android.textLines=CharSequence[] (${textLines.length})\n${textLines.map((line, index) => `              [${index}] ${line}`).join('\n')}`,

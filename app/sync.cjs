@@ -2,6 +2,12 @@ const { ServerError } = require('./server.cjs');
 
 const BATCH_SIZE = 100;
 
+function paymentStatus(state) {
+  if (state === 'MATCHED') return 'matched';
+  if (state === 'AMBIGUOUS') return 'ambiguous';
+  return 'stored';
+}
+
 function retryFields(row, message) {
   const attempts = row.attempts + 1;
   return {
@@ -13,8 +19,7 @@ function retryFields(row, message) {
 
 function resultPatch(row, result) {
   if (result?.transactionId && ['matched', 'already_stored', 'stored_unmatched', 'ambiguous'].includes(result.outcome)) {
-    const status = result.state === 'MATCHED' || result.outcome === 'matched' ? 'matched'
-      : result.state === 'AMBIGUOUS' || result.outcome === 'ambiguous' ? 'ambiguous' : 'stored';
+    const status = paymentStatus(result.state ?? result.outcome.toUpperCase());
     return {
       status,
       reason: undefined,
@@ -35,6 +40,32 @@ function resultPatch(row, result) {
   return retryFields(row, 'No saved result for this payment. Retrying automatically.');
 }
 
+async function refreshStatuses(server, ledger, rows) {
+  const replies = await server.statuses(rows);
+  const byId = new Map(replies.map(result => [result.transactionId, result]));
+  const requested = new Set(rows.map(row => row.id));
+  const updates = new Map();
+  for (const row of ledger.state.rows) {
+    if (!requested.has(row.id) || row.baseUrl !== server.baseUrl ||
+        !['stored', 'ambiguous', 'matched'].includes(row.status)) continue;
+    const result = byId.get(row.transactionId);
+    if (!result || result.idempotencyKey !== row.key ||
+        !['UNMATCHED', 'AMBIGUOUS', 'MATCHED'].includes(result.state) ||
+        typeof result.screenshotWanted !== 'boolean') continue;
+    const patch = {
+      status: paymentStatus(result.state),
+      depositId: result.depositId ?? undefined,
+      matchStatus: result.matchStatus ?? undefined,
+      screenshotWanted: result.screenshotWanted,
+      evidenceUploaded: !result.screenshotWanted,
+    };
+    if (Object.entries(patch).some(([key, value]) => row[key] !== value)) {
+      updates.set(row.id, { ...patch, syncedAt: new Date().toISOString() });
+    }
+  }
+  if (updates.size) ledger.updateRows(updates);
+}
+
 async function submit(server, ledger, rows) {
   let updates;
   try {
@@ -43,7 +74,9 @@ async function submit(server, ledger, rows) {
     const current = new Map(ledger.state.rows.map(row => [row.id, row]));
     updates = rows.map(row => {
       const patch = resultPatch(row, byKey.get(row.key));
-      if (patch.transactionId && current.get(row.id)?.counterpartyAccount !== row.counterpartyAccount) {
+      const live = current.get(row.id);
+      if (patch.transactionId && live && (live.counterpartyAccount !== row.counterpartyAccount ||
+          live.counterparty !== row.counterparty)) {
         patch.detailsPending = true;
       }
       return [row.id, patch];
@@ -91,4 +124,4 @@ async function flush(server, ledger, onChanged = () => {}) {
   }
 }
 
-module.exports = { flush, resultPatch };
+module.exports = { BATCH_SIZE, flush, refreshStatuses, resultPatch };

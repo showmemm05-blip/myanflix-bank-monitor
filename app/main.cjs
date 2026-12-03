@@ -4,14 +4,15 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { Ledger } = require('./ledger.cjs');
 const { Server, baseUrlOf } = require('./server.cjs');
-const { flush } = require('./sync.cjs');
+const { BATCH_SIZE, flush, refreshStatuses } = require('./sync.cjs');
 const { digest, manualFields, parseReceipt, ready, receiptMatches, keyFor } = require('./payments.cjs');
 const phone = require('./phone.cjs');
 
 const ORIGIN = 'bank-monitor://desktop';
 const assets = new Set(['/index.html', '/styles.css', '/renderer.js']);
-const TAP_INTERVAL = 5 * 60_000;
+const TAP_INTERVAL = 4 * 60_000;
 const RECEIPT_RETRY = 10_000;
+const STATUS_REFRESH_INTERVAL = 15_000;
 const MAX_SCREENSHOT = 5 * 1024 * 1024;
 
 protocol.registerSchemesAsPrivileged([
@@ -31,9 +32,9 @@ let accounts = [];
 let accountRequest;
 let activeSync = false;
 let syncGeneration = 0;
-let latestPreview;
+let nextStatusRefresh = 0;
+let statusOffset = 0;
 const keepAwake = new Map();
-const tapScheduled = new Set();
 let receiptCache;
 let token;
 
@@ -84,9 +85,13 @@ function snapshot() {
     });
   }
   const phones = [...devices.values()].map(device => {
-    const { label = 'Off', nextAt } = keepAwake.get(device.serial) ?? {};
+    const tap = monitoring && device.state === 'device' ? keepAwake.get(device.serial) : undefined;
+    const receipt = receiptChecks.get(device.serial);
+    const receiptStatus = monitoring && device.state === 'device' &&
+      receipt?.transportId === device.transportId ? receipt?.label : undefined;
     return {
-      ...device, name: ledger.phoneNameFor(device.serial), pairing: ledger.pairingFor(device.serial), tap: { label, nextAt },
+      ...device, name: ledger.phoneNameFor(device.serial), pairing: ledger.pairingFor(device.serial),
+      tap: tap && { label: tap.label, nextAt: tap.nextAt }, receiptStatus,
     };
   });
   return {
@@ -165,8 +170,10 @@ function installHandlers() {
     token = nextToken;
     accounts = nextAccounts;
     syncGeneration += 1;
+    nextStatusRefresh = 0;
+    statusOffset = 0;
     serverStatus = 'Connected';
-    if (baseUrl !== settings.baseUrl) pauseAllTaps();
+    if (baseUrl !== settings.baseUrl) keepAwake.clear();
     void sync(true);
     return snapshot();
   });
@@ -184,13 +191,13 @@ function installHandlers() {
       baseUrl: currentSettings.baseUrl,
       accountLabel: [selected.subname, selected.accountName].filter(Boolean).join(' · ') || selected.type,
     });
-    if (prior?.paymentAccountId !== selected.id) pauseTap(phoneSerial);
+    if (prior?.paymentAccountId !== selected.id) keepAwake.delete(phoneSerial);
     void sync();
     return snapshot();
   }));
   register('set-monitoring', value => {
     monitoring = value === true;
-    if (!monitoring) pauseAllTaps();
+    if (!monitoring) keepAwake.clear();
     return snapshot();
   });
   register('sync-now', async () => {
@@ -264,35 +271,6 @@ function installHandlers() {
     void sync();
     return snapshot();
   });
-  register('preview-tap', phoneSerial => withPhone(phoneSerial, async () => {
-    const account = linkedAccount(phoneSerial);
-    const device = await currentUsb(phoneSerial);
-    const { image, ...info } = await phone.previewHistory(phoneSerial);
-    requireVisibleImage(Buffer.from(image.split(',')[1], 'base64'));
-    latestPreview = {
-      ...info, phoneSerial, account, transportId: device.transportId, id: randomUUID(), expiresAt: Date.now() + 120_000,
-    };
-    return { id: latestPreview.id, image, width: info.width, height: info.imageHeight };
-  }));
-  register('start-taps', async input => {
-    if (!monitoring) throw new Error('Resume monitoring before enabling the five-minute tap.');
-    const { phoneSerial } = input;
-    const device = await currentUsb(phoneSerial);
-    const preview = latestPreview;
-    const account = ledger.pairingFor(phoneSerial);
-    if (!monitoring || !preview || preview.id !== input.id || preview.phoneSerial !== phoneSerial ||
-        preview.account.paymentAccountId !== account?.paymentAccountId ||
-        preview.account.baseUrl !== account.baseUrl || preview.transportId !== device.transportId ||
-        preview.expiresAt < Date.now()) throw new Error('Refresh the phone preview and choose a blank spot.');
-    phone.checkPoint(preview, input.x, input.y);
-    keepAwake.set(phoneSerial, {
-      label: 'On', transportId: device.transportId, nextAt: Date.now() + TAP_INTERVAL,
-      target: { signature: preview.signature, x: input.x, y: input.y },
-    });
-    latestPreview = undefined;
-    return snapshot();
-  });
-  register('stop-taps', phoneSerial => { pauseTap(phoneSerial); return snapshot(); });
 }
 
 function linkedAccount(phoneSerial) {
@@ -307,16 +285,6 @@ async function currentUsb(serial) {
   if (!device) throw new Error('Connect the selected Samsung phone by USB.');
   if (device.state !== 'device') throw new Error(device.label);
   return device;
-}
-
-function pauseTap(serial, label = 'Off') {
-  if (latestPreview?.phoneSerial === serial) latestPreview = undefined;
-  keepAwake.set(serial, { label });
-}
-
-function pauseAllTaps() {
-  latestPreview = undefined;
-  keepAwake.clear();
 }
 
 function connectedDevice(serial, transportId) {
@@ -353,38 +321,41 @@ async function readNotifications({ serial, transportId }) {
 function awaitsScreenshot(row, account) {
   return row.phoneSerial === account.phoneSerial && row.paymentAccountId === account.paymentAccountId &&
     row.baseUrl === account.baseUrl && row.source === 'Phone alert' && !row.conflictingKey &&
-    (row.txCode || (row.amount && (row.occurredAt || row.postedAt))) &&
+    (row.txCode || (row.amount && row.occurredAt) || row.postedAt) &&
     !row.evidence && !row.evidenceUploaded && row.screenshotWanted !== false &&
     ['needs-receipt', 'queued', 'stored', 'matched', 'ambiguous'].includes(row.status);
 }
 
 function scheduleReceiptCapture({ serial, transportId }) {
-  const check = receiptChecks.get(serial);
+  const previous = receiptChecks.get(serial);
+  const check = previous?.transportId === transportId ? previous : undefined;
   const account = ledger.pairingFor(serial);
   if (check?.running || check?.retryAt > Date.now() || !account ||
       !ledger.state.rows.some(row => awaitsScreenshot(row, account))) return;
-  receiptChecks.set(serial, { running: true });
+  const active = { running: true, transportId, label: 'Checking KPay receipts' };
+  receiptChecks.set(serial, active);
   const samePhone = () => {
     const current = ledger.pairingFor(serial);
     return connectedDevice(serial, transportId) && current?.baseUrl === account.baseUrl &&
       current.paymentAccountId === account.paymentAccountId;
   };
-  const shouldCapture = () => monitoring && samePhone() &&
-    !(latestPreview?.phoneSerial === serial && latestPreview.expiresAt > Date.now());
+  const shouldCapture = () => monitoring && samePhone();
   void withPhone(serial, async () => {
     let saved = false;
     let cursor = check?.cursor ?? 0;
+    const scan = { ...check?.scan, fastRetry: false };
+    let label = 'Waiting for a matching KPay receipt';
     try {
       if (!shouldCapture()) return;
       const pending = ledger.state.rows.filter(row => awaitsScreenshot(row, account));
       if (!pending.length) return;
       cursor %= pending.length;
       const order = [...pending.slice(cursor), ...pending.slice(0, cursor)];
-      const receipt = await phone.capturePendingReceipt(serial, order, shouldCapture, samePhone);
+      const receipt = await phone.capturePendingReceipt(serial, order, shouldCapture, samePhone, scan);
       if (!receipt || !shouldCapture()) return;
-      const { id, fields, png } = receipt;
+      const { id, fields, png, historyVerified } = receipt;
       const row = ledger.state.rows.find(item => item.id === id);
-      if (!row || !awaitsScreenshot(row, account) || !receiptMatches(row, fields) || png.length > MAX_SCREENSHOT) return;
+      if (!row || !awaitsScreenshot(row, account) || !receiptMatches(row, fields, historyVerified) || png.length > MAX_SCREENSHOT) return;
       const key = keyFor(account.paymentAccountId, fields.txCode);
       if (!row.txCode && ledger.state.rows.some(item => item.id !== id && item.baseUrl === account.baseUrl && item.key === key)) return;
       requireVisibleImage(png);
@@ -393,29 +364,38 @@ function scheduleReceiptCapture({ serial, transportId }) {
       if (row.status === 'needs-receipt') ledger.complete(id, fields, evidence);
       else ledger.addReceipts(account, [{ fields, evidence, source: 'Phone receipt' }]);
       saved = true;
-    } catch {
-      // Leave the payment in the existing queue while the correct receipt is unavailable.
+    } catch (error) {
+      label = error instanceof phone.ReceiptScreenError ? error.message : 'Waiting for a readable KPay receipt';
     } finally {
-      receiptChecks.set(serial, { retryAt: saved ? 0 : Date.now() + RECEIPT_RETRY, cursor: saved ? 0 : cursor + 1 });
+      if (receiptChecks.get(serial) === active) {
+        receiptChecks.set(serial, {
+          transportId, scan, retryAt: saved || scan.fastRetry ? 0 : Date.now() + RECEIPT_RETRY,
+          cursor: saved ? 0 : cursor + 1,
+          label: saved ? 'Receipt captured' : label,
+        });
+      }
       if (saved) void sync();
     }
   });
 }
 
 function scheduleTap({ serial, transportId }) {
-  const tap = keepAwake.get(serial);
-  if (!tap?.nextAt || tap.nextAt > Date.now() || tapScheduled.has(serial)) return;
-  tapScheduled.add(serial);
+  if (!ledger.pairingFor(serial)) return;
+  const previous = keepAwake.get(serial);
+  if (previous?.running || previous?.nextAt > Date.now()) return;
+  const tap = { transportId, running: true, label: previous?.label ?? 'Checking screen' };
+  keepAwake.set(serial, tap);
   const readyToTap = () => monitoring && keepAwake.get(serial) === tap && Boolean(connectedDevice(serial, transportId));
   void withPhone(serial, async () => {
     try {
       if (!readyToTap()) return;
-      await phone.tapHistory(serial, tap.target, readyToTap);
-      if (readyToTap()) tap.nextAt = Date.now() + TAP_INTERVAL;
-    } catch {
-      if (keepAwake.get(serial) === tap) pauseTap(serial, 'Paused · check KPay history');
+      tap.label = await phone.keepScreenAwake(serial, transportId, readyToTap);
+    } catch (error) {
+      tap.label = error instanceof phone.ReceiptScreenError && error.message.includes('locked or asleep')
+        ? 'Unlock the phone to resume taps' : 'Waiting for a clear KPay screen';
     } finally {
-      tapScheduled.delete(serial);
+      tap.running = false;
+      tap.nextAt = Date.now() + TAP_INTERVAL;
     }
   });
 }
@@ -428,7 +408,7 @@ async function checkPhones() {
     seenPhones.set(device.serial, device.model);
   }
   for (const [serial, tap] of keepAwake) {
-    if (tap.target && !connectedDevice(serial, tap.transportId)) pauseTap(serial, 'Paused · USB disconnected');
+    if (!connectedDevice(serial, tap.transportId)) keepAwake.delete(serial);
   }
   if (!monitoring) return;
   for (const device of phoneStatus.phones.filter(item => item.state === 'device')) {
@@ -442,8 +422,8 @@ async function checkPhones() {
       notificationReads.set(serial, transportId);
       void readNotifications(device);
     }
-    scheduleReceiptCapture(device);
     scheduleTap(device);
+    scheduleReceiptCapture(device);
   }
 }
 
@@ -454,7 +434,11 @@ async function sync(force = false) {
     row.status === 'queued' || row.detailsPending ||
     (row.evidence && row.screenshotWanted && !row.evidenceUploaded)
   ));
-  if (!force && !rows.some(row => row.nextAttempt <= Date.now())) return;
+  const now = Date.now();
+  const tracked = force || now >= nextStatusRefresh ? ledger.state.rows.filter(row =>
+    row.baseUrl === baseUrl && row.transactionId && row.key && ['stored', 'ambiguous', 'matched'].includes(row.status)
+  ) : [];
+  if (!force && !tracked.length && !rows.some(row => row.nextAttempt <= now)) return;
   if (force && rows.length) ledger.updateRows(new Map(rows.map(row => [row.id, { nextAttempt: 0 }])));
   const generation = syncGeneration;
   activeSync = true;
@@ -463,6 +447,13 @@ async function sync(force = false) {
     if (force || !accounts.length) await refreshAccounts();
     if (generation !== syncGeneration) return;
     await flush(client, ledger);
+    if (generation === syncGeneration && tracked.length) {
+      const start = statusOffset % tracked.length;
+      const batch = tracked.slice(start, start + BATCH_SIZE);
+      nextStatusRefresh = Date.now() + STATUS_REFRESH_INTERVAL;
+      await refreshStatuses(client, ledger, batch);
+      if (generation === syncGeneration) statusOffset = (start + batch.length) % tracked.length;
+    }
     if (generation === syncGeneration) serverStatus = 'Connected';
   } catch (error) {
     if (generation === syncGeneration) serverStatus = error.message;

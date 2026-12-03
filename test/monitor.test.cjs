@@ -4,10 +4,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Ledger } = require('../app/ledger.cjs');
-const { digest, manualFields, parseReceipt } = require('../app/payments.cjs');
+const { digest, historyTime, manualFields, parseReceipt, receiptMatches } = require('../app/payments.cjs');
 const { baseUrlOf, ServerError } = require('../app/server.cjs');
-const { flush } = require('../app/sync.cjs');
-const { inspectHistory, checkPoint } = require('../app/phone.cjs');
+const { flush, refreshStatuses } = require('../app/sync.cjs');
+const { inspectKPayScreen, blankPoint } = require('../app/phone.cjs');
 
 const account = {
   phoneSerial: 'USB-SAMSUNG', paymentAccountId: '84c79ee2-026b-4218-8595-fc8c4aefcf06',
@@ -17,11 +17,45 @@ const time = Date.parse('2026-11-30T02:45:00Z');
 const alert = (index, text = `You received 25,000 MMK\nTxn ID: KBZ${String(index).padStart(8, '0')}\n2026-11-30 09:15:00`) =>
   ({ text, postedAt: time, id: digest('phone-alert', index) });
 
+test('KPay relative History dates use Yangon time and a plain alert needs verified History', () => {
+  const now = Date.parse('2026-12-02T18:05:00Z');
+  assert.equal(historyTime('Today 00:30:00', undefined, now), '2026-12-02T18:00:00.000Z');
+  assert.equal(historyTime('Yesterday 23:59:59', undefined, now), '2026-12-02T17:29:59.000Z');
+  assert.equal(historyTime('02/12 23:59:59', '2026', now), '2026-12-02T17:29:59.000Z');
+  const receipt = { txCode: 'KBZ0000001', amount: 12_000, occurredAt: historyTime('Today 00:30:00', undefined, now) };
+  const plainAlert = { postedAt: '2026-12-02T18:00:01.000Z' };
+  assert.equal(receiptMatches(plainAlert, receipt), false);
+  assert.equal(receiptMatches(plainAlert, receipt, true), true);
+  assert.equal(receiptMatches({ postedAt: '2026-12-02T18:02:00.000Z' }, receipt, true), false);
+});
+
 function openLedger(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bank-monitor-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return new Ledger(dir);
 }
+
+test('a stored receipt picks up a later deposit match without resubmitting the payment', async t => {
+  const ledger = openLedger(t);
+  ledger.ingestAlerts(account, [alert(1)]);
+  const row = ledger.state.rows[0];
+  const transactionId = '24f21702-bc4a-4fa4-926d-69de2ac31b21';
+  ledger.updateRows(new Map([[row.id, { status: 'stored', transactionId, evidenceUploaded: true }]]));
+  const server = {
+    baseUrl: account.baseUrl,
+    async statuses(rows) {
+      assert.equal(rows[0].transactionId, transactionId);
+      return [{ transactionId, idempotencyKey: row.key, state: 'MATCHED', depositId: 'new-deposit',
+        matchStatus: 'MATCHED', screenshotWanted: false }];
+    },
+  };
+  await refreshStatuses(server, ledger, ledger.state.rows);
+  const updated = ledger.state.rows[0];
+  assert.equal(updated.status, 'matched');
+  assert.equal(updated.depositId, 'new-deposit');
+  assert.equal(updated.matchStatus, 'MATCHED');
+  assert.equal(updated.evidenceUploaded, true);
+});
 
 test('initial notice and later receipt preserve Myanmar digits, timezone and leading zeros', () => {
   const fields = parseReceipt('You received ၂၅,၀၀၀ MMK\nTxn ID: ၀၀၄၁၂၃၄၅၆\n30 Nov 2026 9:15 AM\nSender name: Test User\nSender account no: 0912345678');
@@ -114,17 +148,16 @@ test('conflicting details for the same full code stay visible without a second s
   assert.ok(!ledger.state.rows[1].key);
 });
 
-test('tap target must be outside controls on an identified KPay history screen', () => {
+test('automatic taps pick a blank spot and skip screens covered by controls or overlays', () => {
   const node = attrs => `<node package="com.kbzbank.kpaycustomer" ${attrs}/>`;
   const xml = `<hierarchy rotation="0">${node('bounds="[0,0][1080,2200]"')}
     ${node('bounds="[70,80][600,150]" text="Transaction History"')}
-    ${node('bounds="[0,250][1080,480]" clickable="true" text="Receipt"')}</hierarchy>`;
-  const history = inspectHistory(xml, 'test');
-  checkPoint(history, 800, 800);
-  assert.throws(() => checkPoint(history, 200, 470), /blank spot/);
-  assert.throws(() => inspectHistory(xml.replace('Transaction History', 'Home'), 'test'), /transaction history/);
-  assert.throws(() => inspectHistory(xml.replace('Receipt', 'Confirm'), 'test'), /transaction history/);
-  assert.notEqual(history.signature, inspectHistory(xml.replace('1080,480', '1080,500'), 'test').signature);
+    ${node('bounds="[500,70][630,190]" clickable="true" text="Receipt"')}</hierarchy>`;
+  assert.deepEqual(blankPoint(inspectKPayScreen(xml)), { x: 346, y: 154 });
+  assert.throws(() => inspectKPayScreen(xml.replace('Transaction History', 'Home')), /clear KPay screen/);
+  assert.throws(() => inspectKPayScreen(xml.replace('Receipt', 'Confirm')), /clear KPay screen/);
+  const overlay = '<node package="com.android.systemui" bounds="[0,0][1080,2200]" />';
+  assert.equal(blankPoint(inspectKPayScreen(xml.replace('</hierarchy>', `${overlay}</hierarchy>`))), undefined);
 });
 
 test('desktop notification capture keeps an entire burst and ignores unrelated notifications', t => {

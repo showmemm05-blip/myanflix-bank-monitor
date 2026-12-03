@@ -102,10 +102,11 @@ function ready(fields) {
   return Boolean(fields.txCode && fields.amount && fields.occurredAt);
 }
 
-function receiptMatches(row, fields) {
+function receiptMatches(row, fields, allowTimeOnly = false) {
   if (row.amount && row.amount !== fields.amount) return false;
   return row.txCode ? row.txCode.toUpperCase() === fields.txCode?.toUpperCase() &&
-    (!row.occurredAt || row.occurredAt === fields.occurredAt) : Boolean(row.amount && receiptTimeMatches(row, fields));
+    (!row.occurredAt || row.occurredAt === fields.occurredAt) :
+    Boolean((row.amount || (allowTimeOnly && row.postedAt)) && receiptTimeMatches(row, fields));
 }
 
 function receiptTimeMatches(row, fields) {
@@ -114,8 +115,23 @@ function receiptTimeMatches(row, fields) {
   return notificationDelay >= 0 && notificationDelay <= 60_000;
 }
 
+function historyTime(text, year, now = Date.now()) {
+  const value = String(text ?? '').trim().replace(/[၀-၉]/g, digit => String(digit.charCodeAt(0) - 0x1040));
+  const relative = /^(today|yesterday|ယနေ့|ဒီနေ့|မနေ့က)\s+(\d{2}:\d{2}:\d{2})$/iu.exec(value);
+  if (relative) {
+    const yesterday = /^(?:yesterday|မနေ့က)$/iu.test(relative[1]);
+    const date = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Yangon', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(now - (yesterday ? 86_400_000 : 0));
+    return parseReceipt(`Transfer From\n${date} ${relative[2]}`)?.occurredAt;
+  }
+  const day = /^(\d{2}\/\d{2})\s+(\d{2}:\d{2}:\d{2})$/.exec(value);
+  if (year && day) return parseReceipt(`Transfer From\n${day[1]}/${year} ${day[2]}`)?.occurredAt;
+  return parseReceipt(`Transfer From\n${value}`)?.occurredAt;
+}
+
 function keyFor(paymentAccountId, txCode) {
   return digest('myanflix-kbzpay-received', paymentAccountId, txCode.toUpperCase());
 }
 
-module.exports = { digest, parseReceipt, manualFields, ready, receiptMatches, receiptTimeMatches, keyFor };
+module.exports = { digest, parseReceipt, manualFields, ready, receiptMatches, receiptTimeMatches, historyTime, keyFor };
