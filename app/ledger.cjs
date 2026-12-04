@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { parseReceipt, ready, keyFor } = require('./payments.cjs');
+const { digest, parseReceipt, ready, keyFor } = require('./payments.cjs');
 
 function writeAtomic(file, data) {
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -61,6 +61,51 @@ class Ledger {
 
   pairingFor(serial) {
     return this.state.settings.pairings.find(account => account.phoneSerial === serial);
+  }
+
+  encryptedAccountPin(account) {
+    const key = digest('kbzpay-pin', account.baseUrl, account.paymentAccountId);
+    return this.state.settings.accountPins?.[key];
+  }
+
+  setEncryptedAccountPin(account, encrypted) {
+    const key = digest('kbzpay-pin', account.baseUrl, account.paymentAccountId);
+    this.change(state => {
+      state.settings.accountPins ??= {};
+      if (encrypted) state.settings.accountPins[key] = encrypted;
+      else delete state.settings.accountPins[key];
+    });
+  }
+
+  accountNote({ baseUrl, paymentAccountId }) {
+    const key = digest('account-note', baseUrl, paymentAccountId);
+    return this.state.settings.accountNotes?.[key] ?? '';
+  }
+
+  setAccountNote(account, value) {
+    if (typeof value !== 'string' || value.length > 1000) {
+      throw new Error('Use up to 1,000 characters for account notes.');
+    }
+    const note = value.trim();
+    if (note === this.accountNote(account)) return;
+    const key = digest('account-note', account.baseUrl, account.paymentAccountId);
+    this.change(state => {
+      state.settings.accountNotes ??= {};
+      if (note) state.settings.accountNotes[key] = note;
+      else delete state.settings.accountNotes[key];
+    });
+  }
+
+  payoutFor(serial) {
+    return this.state.payouts?.[serial];
+  }
+
+  setPayout(serial, payout) {
+    this.change(state => {
+      state.payouts ??= {};
+      if (payout) state.payouts[serial] = payout;
+      else delete state.payouts[serial];
+    });
   }
 
   phoneNameFor(serial) {

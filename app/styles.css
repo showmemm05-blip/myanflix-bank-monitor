@@ -65,6 +65,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 .dashboard-phone-details { display: grid; overflow-wrap: anywhere; }
 .dashboard-phone-details strong { font-size: 13px; }
+.dashboard-phone-details .text-button { justify-self: start; text-align: left; }
+.account-note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .usb-badge {
   display: inline-flex; align-items: center; gap: 5px; border-radius: 5px; padding: 3px 6px;
   background: #eef2f5; color: #455b6b; font-size: 11px; line-height: 1.35; font-weight: 650;
@@ -138,8 +140,9 @@ dialog::backdrop { background: #14253670; }
 .device-list { display: grid; gap: 6px; list-style: none; margin: 0; padding: 0; }
 .device-list li { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 3px 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
 .device-list strong { font-size: 13px; overflow-wrap: anywhere; }
+.bank-account-notes .account-note-text { grid-column: 1 / -1; margin: 0; }
 .device-account { font-size: 12px; color: var(--muted); }
-.device-rename { justify-self: end; }
+.device-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 10px; }
 .dialog-section p, .dialog-section ol { font-size: 13px; line-height: 1.5; color: var(--muted); }
 .dialog-section ol { margin: 1px 0; padding-left: 21px; }
 .dialog-section label { display: grid; gap: 5px; color: #435869; font-weight: 550; font-size: 12px; }

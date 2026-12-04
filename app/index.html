@@ -114,6 +114,16 @@
           <button class="btn primary" type="submit">Save name</button>
         </div>
       </form>
+      <form id="account-pin-form" aria-labelledby="account-pin-title" hidden>
+        <h4 id="account-pin-title"></h4>
+        <label>KBZPay PIN <input name="pin" type="password" inputmode="numeric" pattern="[0-9]+" maxlength="16" autocomplete="off" required></label>
+        <p id="account-pin-note" class="secondary">Saved securely on this computer.</p>
+        <div class="dialog-actions">
+          <button class="btn" id="remove-account-pin" type="button" hidden>Remove saved PIN</button>
+          <button class="btn" id="cancel-account-pin" type="button">Cancel</button>
+          <button class="btn primary" id="save-account-pin" type="submit">Save PIN</button>
+        </div>
+      </form>
       <form id="pair-form">
         <label>USB phone <select name="phoneSerial" required></select></label>
         <label>KPay receiving account <select name="account" required></select></label>
@@ -124,6 +134,22 @@
         </div>
       </form>
     </section>
+    <section class="dialog-section">
+      <h3 id="bank-account-notes-title">Bank account notes</h3>
+      <p id="bank-account-notes-empty" hidden>No bank accounts available.</p>
+      <ul class="device-list bank-account-notes" id="bank-account-notes" aria-labelledby="bank-account-notes-title"></ul>
+    </section>
+  </dialog>
+
+  <dialog id="account-notes-dialog" aria-labelledby="account-notes-title">
+    <div class="dialog-head"><h2 id="account-notes-title"></h2><button class="close" data-close aria-label="Close notes">×</button></div>
+    <form id="account-notes-form" class="dialog-section">
+      <label>Notes <textarea name="notes" rows="3" maxlength="1000" placeholder="e.g. Account used for evening shift deposits"></textarea></label>
+      <div class="dialog-actions">
+        <button class="btn" type="button" data-close>Cancel</button>
+        <button class="btn primary" type="submit">Save notes</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="import-dialog">

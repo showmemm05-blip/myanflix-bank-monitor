@@ -96,6 +96,38 @@ class Server {
     return body.results;
   }
 
+  async claimPayout(paymentAccountId) {
+    const result = await this.request('/payout-preparations/claim', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paymentAccountId }),
+    }, 6_000);
+    return result.job;
+  }
+
+  async reportPayout(id, reason) {
+    return this.request(`/payout-preparations/${id}/result`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason }),
+    }, 8_000);
+  }
+
+  async payoutWaitingForReceipt(paymentAccountId) {
+    try {
+      const result = await this.request('/payout-preparations/waiting-for-receipt', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paymentAccountId }),
+      }, 6_000);
+      return result.job;
+    } catch (error) {
+      if (error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async savePayoutReceipt(id, txCode, file) {
+    const payload = new FormData();
+    payload.set('txCode', txCode);
+    payload.set('file', new Blob([fs.readFileSync(file)], { type: 'image/png' }), 'receipt.png');
+    return this.request(`/payout-preparations/${id}/receipt`, { method: 'POST', body: payload });
+  }
+
   async upload(row, file) {
     if (!/^[a-f0-9-]{36}$/i.test(row.transactionId)) throw new Error('Invalid evidence destination.');
     const payload = new FormData();

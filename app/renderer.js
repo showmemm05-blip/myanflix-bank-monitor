@@ -19,9 +19,12 @@ let receipt;
 let toastTimer;
 let renderedPhones;
 let renderedDashboardPhones;
+let renderedAccountNotes;
 let refreshingAccounts = false;
 let lastAccountRefresh = 0;
 let editingPhone;
+let editingPinAccount;
+let editingNotesAccount;
 const busyButtons = new Set();
 
 function element(tag, value, className) {
@@ -92,7 +95,9 @@ const phoneConnectionLabels = {
 function renderDashboardPhones() {
   const phones = data.phones.toSorted((left, right) => left.serial.localeCompare(right.serial));
   const signature = JSON.stringify(phones.map(device => [
-    device.serial, device.name, device.model, device.state, device.pairing?.accountLabel, device.receiptStatus, device.tap?.label,
+    device.serial, device.name, device.model, device.state, device.pairing?.accountLabel,
+    device.pairing?.paymentAccountId, device.pairing?.baseUrl, device.pinSaved,
+    device.receiptStatus, device.tap?.label, device.payoutStatus, device.pairing?.notes,
   ]));
   if (signature === renderedDashboardPhones) return;
   renderedDashboardPhones = signature;
@@ -104,7 +109,20 @@ function renderDashboardPhones() {
     const details = element('div', undefined, 'dashboard-phone-details');
     details.append(element('strong', device.name || phoneName(device)));
     details.append(element('span', device.pairing?.accountLabel ?? 'Awaiting pairing', 'secondary'));
+    const note = device.pairing?.notes;
+    if (note) details.append(element('span', note, 'secondary account-note-text'));
+    if (device.pairing) {
+      const pin = element('button', device.pinSaved ? 'PIN saved · Manage' : 'PIN not saved · Add', 'text-button');
+      pin.type = 'button';
+      pin.setAttribute('aria-label', `${pin.textContent} for ${device.name || phoneName(device)}`);
+      pin.addEventListener('click', () => {
+        openSettings(device.serial);
+        openAccountPin(device);
+      });
+      details.append(pin);
+    }
     if (device.receiptStatus) details.append(element('span', device.receiptStatus, 'secondary'));
+    if (device.payoutStatus) details.append(element('span', device.payoutStatus, 'secondary'));
     if (device.tap?.label) details.append(element('span', device.tap.label, 'secondary'));
     const status = element('span', phoneConnectionLabels[device.state] ?? 'Offline', 'usb-badge');
     status.dataset.state = device.state;
@@ -135,7 +153,10 @@ function render() {
     : data.monitoring ? 'Waiting for a paired USB phone' : 'Monitoring paused';
   $('tap-status').classList.toggle('good', automaticTap);
   $('setup-card').hidden = Boolean(pairedCount && paired.length === connectedCount);
-  if ($('settings-dialog').open) renderSettingsPhones();
+  if ($('settings-dialog').open) {
+    renderSettingsPhones();
+    renderAccountNotes();
+  }
   if ($('receipt-dialog').open) renderReceiptPhones();
   if ($('import-dialog').open) fillImportOptions();
   for (const button of document.querySelectorAll('[data-filter]')) {
@@ -251,6 +272,7 @@ function renderSettingsPhones(preferred) {
   }
   const signature = JSON.stringify(data.phones.map(device => [
     device.serial, device.model, device.name, device.label, device.pairing?.accountLabel,
+    device.pairing?.paymentAccountId, device.pinSaved,
   ]));
   if (signature === renderedPhones) return;
   renderedPhones = signature;
@@ -258,22 +280,73 @@ function renderSettingsPhones(preferred) {
     const row = element('li');
     row.append(element('strong', phoneName(device)), element('span', device.label, 'secondary'));
     row.append(element('span', device.pairing?.accountLabel ?? 'Awaiting pairing', 'device-account'));
-    const rename = element('button', 'Rename', 'text-button device-rename');
+    const actions = element('div', undefined, 'device-actions');
+    const rename = element('button', 'Rename', 'text-button');
     rename.type = 'button';
     rename.setAttribute('aria-label', `Rename ${phoneName(device)}`);
     rename.addEventListener('click', () => openPhoneName(device));
-    row.append(rename);
+    actions.append(rename);
+    if (device.pairing) {
+      const pin = element('button', device.pinSaved ? 'Manage PIN' : 'Add PIN', 'text-button');
+      pin.type = 'button';
+      pin.setAttribute('aria-label', `${device.pinSaved ? 'Manage' : 'Add'} PIN for ${device.pairing.accountLabel}`);
+      pin.addEventListener('click', () => openAccountPin(device));
+      actions.append(pin);
+    }
+    row.append(actions);
     return row;
   }));
 }
 
 function openPhoneName(device) {
+  closeAccountPin();
   editingPhone = device.serial;
   const form = $('phone-name-form');
   form.elements.phoneName.value = device.name ?? '';
   $('phone-name-note').textContent = `Leave blank to use ${device.model || 'Samsung'} · ${device.serial}.`;
   form.hidden = false;
   form.elements.phoneName.focus();
+}
+
+function openAccountPin(device) {
+  closePhoneName();
+  const form = $('account-pin-form');
+  const { baseUrl, paymentAccountId, accountLabel } = device.pairing;
+  editingPinAccount = { phoneSerial: device.serial, baseUrl, paymentAccountId };
+  form.reset();
+  $('account-pin-title').textContent = `${device.name || phoneName(device)} · ${accountLabel}`;
+  $('account-pin-note').textContent = device.pinSaved
+    ? 'PIN saved on this computer. Enter a new PIN to replace it.'
+    : 'The PIN is saved locally using your computer’s credential protection.';
+  $('save-account-pin').textContent = device.pinSaved ? 'Replace PIN' : 'Save PIN';
+  $('remove-account-pin').hidden = !device.pinSaved;
+  form.hidden = false;
+  form.elements.pin.focus();
+}
+
+function closeAccountPin() {
+  editingPinAccount = undefined;
+  const form = $('account-pin-form');
+  form.reset();
+  form.hidden = true;
+}
+
+function changeAccountPin(button, pin) {
+  const account = editingPinAccount;
+  if (!account) return;
+  const form = $('account-pin-form');
+  const controls = [...form.querySelectorAll('button, input')];
+  controls.forEach(control => { control.disabled = true; });
+  form.reset();
+  void action(button, async () => {
+    try {
+      data = await api('save-account-pin', { ...account, pin });
+      if (editingPinAccount === account) closeAccountPin();
+      message(pin === null ? 'Saved PIN removed.' : 'PIN saved on this computer.');
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+    }
+  });
 }
 
 function closePhoneName() {
@@ -310,12 +383,39 @@ async function refreshAccountOptions() {
   }
 }
 
+function renderAccountNotes() {
+  const accounts = data.noteAccounts ?? [];
+  const signature = JSON.stringify([data.baseUrl, accounts]);
+  if (signature === renderedAccountNotes) return;
+  renderedAccountNotes = signature;
+  $('bank-account-notes-empty').hidden = accounts.length > 0;
+  $('bank-account-notes').replaceChildren(...accounts.map(account => {
+    const row = element('li');
+    const edit = element('button', 'Edit notes', 'text-button');
+    edit.type = 'button';
+    edit.setAttribute('aria-label', `Edit notes for ${account.label}`);
+    edit.addEventListener('click', () => openAccountNotes(account));
+    row.append(element('strong', account.label), edit, element('p', account.notes || 'No notes saved.', 'account-note-text'));
+    return row;
+  }));
+}
+
+function openAccountNotes(account) {
+  editingNotesAccount = { paymentAccountId: account.paymentAccountId, baseUrl: data.baseUrl };
+  $('account-notes-title').textContent = `Notes for ${account.label}`;
+  const notes = $('account-notes-form').elements.notes;
+  notes.value = account.notes;
+  $('account-notes-dialog').showModal();
+  notes.focus();
+}
+
 function openSettings(serial) {
   const form = $('server-form');
   form.elements.baseUrl.value = data.baseUrl ?? 'http://localhost:3001/api';
   form.elements.token.value = '';
   form.elements.token.placeholder = data.tokenSaved ? 'Saved · enter a new token to replace it' : 'Enter Bank Monitor token';
   renderSettingsPhones(serial);
+  renderAccountNotes();
   $('settings-dialog').showModal();
   void refreshAccountOptions();
 }
@@ -447,7 +547,32 @@ $('settings').addEventListener('click', () => openSettings());
 $('setup-button').addEventListener('click', () => openSettings());
 $('manage-phones').addEventListener('click', () => openSettings());
 $('settings-dialog').addEventListener('close', closePhoneName);
+$('settings-dialog').addEventListener('close', closeAccountPin);
+$('account-notes-dialog').addEventListener('close', () => {
+  editingNotesAccount = undefined;
+  $('account-notes-form').reset();
+});
+$('account-notes-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const account = editingNotesAccount;
+  if (!account) return;
+  const field = event.currentTarget.elements.notes;
+  const notes = field.value;
+  void action(event.submitter, async () => {
+    data = await api('save-account-note', { ...account, notes });
+    if (editingNotesAccount === account && field.value === notes) {
+      $('account-notes-dialog').close();
+    }
+    message('Account notes saved.');
+  });
+});
 $('cancel-phone-name').addEventListener('click', closePhoneName);
+$('cancel-account-pin').addEventListener('click', closeAccountPin);
+$('account-pin-form').addEventListener('submit', event => {
+  event.preventDefault();
+  changeAccountPin(event.submitter, event.currentTarget.elements.pin.value);
+});
+$('remove-account-pin').addEventListener('click', event => changeAccountPin(event.currentTarget, null));
 $('phone-name-form').addEventListener('submit', event => {
   event.preventDefault();
   const phoneSerial = editingPhone;

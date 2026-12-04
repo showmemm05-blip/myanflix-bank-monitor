@@ -3,6 +3,7 @@ const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { Ledger } = require('./ledger.cjs');
+
 const { Server, baseUrlOf } = require('./server.cjs');
 const { BATCH_SIZE, flush, refreshStatuses } = require('./sync.cjs');
 const { digest, manualFields, parseReceipt, ready, receiptMatches, keyFor } = require('./payments.cjs');
@@ -14,6 +15,9 @@ const TAP_INTERVAL = 4 * 60_000;
 const RECEIPT_RETRY = 10_000;
 const STATUS_REFRESH_INTERVAL = 15_000;
 const MAX_SCREENSHOT = 5 * 1024 * 1024;
+const PAYOUT_POLL_INTERVAL = 5_000;
+const PAYOUT_RECEIPT_WINDOW = 30 * 60_000;
+const WAITING_FOR_PIN = 'KBZPay is waiting for PIN entry on this phone';
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'bank-monitor', privileges: { standard: true, secure: true, supportFetchAPI: true } },
@@ -26,6 +30,7 @@ const seenPhones = new Map();
 const phoneQueues = new Map();
 const notificationReads = new Map();
 const receiptChecks = new Map();
+const payoutChecks = new Map();
 let monitoring = true;
 let serverStatus = 'Connect to MyanFlix in Settings';
 let accounts = [];
@@ -57,24 +62,52 @@ async function refreshAccounts() {
   const generation = syncGeneration;
   if (accountRequest?.generation === generation) return accountRequest.promise;
   const request = { generation };
-  request.promise = server().accounts().then(nextAccounts => {
-    if (generation === syncGeneration) accounts = nextAccounts;
-  }).finally(() => {
-    if (accountRequest === request) accountRequest = undefined;
-  });
+  request.promise = server()
+    .accounts()
+    .then(nextAccounts => {
+      if (generation === syncGeneration) accounts = nextAccounts;
+    })
+    .finally(() => {
+      if (accountRequest === request) accountRequest = undefined;
+    });
   accountRequest = request;
   return request.promise;
 }
 
+function accountNoteOptions() {
+  const { baseUrl, pairings } = ledger.state.settings;
+  const options = new Map(
+    pairings
+      .filter(account => account.baseUrl === baseUrl)
+      .map(account => [account.paymentAccountId, account.accountLabel]),
+  );
+  for (const account of accounts) {
+    const label =
+      [account.subname, account.accountName, account.accountNumber].filter(Boolean).join(' · ') || account.type;
+    options.set(account.id, label);
+  }
+  return options;
+}
+
 function snapshot() {
   const { baseUrl, monitorSerial, pairings, phoneNames = {} } = ledger.state.settings;
+  const noteAccounts = [...accountNoteOptions()].map(([paymentAccountId, label]) => ({
+    paymentAccountId,
+    label,
+    notes: ledger.accountNote({ baseUrl, paymentAccountId }),
+  }));
+  const notesByAccount = new Map(noteAccounts.map(account => [account.paymentAccountId, account.notes]));
   const rows = ledger.state.rows.map(({ evidence, key, conflictingKey, nextAttempt, attempts, ...row }) => ({
     ...row,
     phoneName: ledger.phoneNameFor(row.phoneSerial),
     hasEvidence: Boolean(evidence || row.evidenceUploaded),
   }));
   const devices = new Map(phoneStatus.phones.map(device => [device.serial, device]));
-  const knownSerials = new Set([...pairings.map(pairing => pairing.phoneSerial), ...Object.keys(phoneNames), ...seenPhones.keys()]);
+  const knownSerials = new Set([
+    ...pairings.map(pairing => pairing.phoneSerial),
+    ...Object.keys(phoneNames),
+    ...seenPhones.keys(),
+  ]);
   for (const serial of knownSerials) {
     if (devices.has(serial)) continue;
     devices.set(serial, {
@@ -85,25 +118,48 @@ function snapshot() {
     });
   }
   const phones = [...devices.values()].map(device => {
+    const pairing = ledger.pairingFor(device.serial);
+    const notes = pairing?.baseUrl === baseUrl ? notesByAccount.get(pairing.paymentAccountId) : undefined;
     const tap = monitoring && device.state === 'device' ? keepAwake.get(device.serial) : undefined;
     const receipt = receiptChecks.get(device.serial);
-    const receiptStatus = monitoring && device.state === 'device' &&
-      receipt?.transportId === device.transportId ? receipt?.label : undefined;
+    const receiptStatus =
+      monitoring && device.state === 'device' && receipt?.transportId === device.transportId
+        ? receipt?.label
+        : undefined;
+    const payoutStatus = device.state === 'device' ? payoutChecks.get(device.serial)?.label : undefined;
     return {
-      ...device, name: ledger.phoneNameFor(device.serial), pairing: ledger.pairingFor(device.serial),
-      tap: tap && { label: tap.label, nextAt: tap.nextAt }, receiptStatus,
+      ...device,
+      name: ledger.phoneNameFor(device.serial),
+      pairing: pairing && { ...pairing, notes: notes ?? '' },
+      pinSaved: Boolean(pairing && ledger.encryptedAccountPin(pairing)),
+      tap: tap && { label: tap.label, nextAt: tap.nextAt },
+      receiptStatus,
+      payoutStatus,
     };
   });
   return {
-    baseUrl, monitorSerial, pairings, accounts, tokenSaved: Boolean(token),
-    phones, usbStatus: phoneStatus.label, monitoring, serverStatus, syncing: activeSync, rows,
+    baseUrl,
+    monitorSerial,
+    pairings,
+    accounts: accounts.map(account => ({ ...account, notes: notesByAccount.get(account.id) ?? '' })),
+    noteAccounts,
+    tokenSaved: Boolean(token),
+    phones,
+    usbStatus: phoneStatus.label,
+    monitoring,
+    serverStatus,
+    syncing: activeSync,
+    rows,
   };
 }
 
 function register(name, handler) {
   ipcMain.handle(name, (event, value) => {
-    if (event.sender !== window?.webContents || event.senderFrame !== event.sender.mainFrame ||
-        event.senderFrame.url !== `${ORIGIN}/index.html`) {
+    if (
+      event.sender !== window?.webContents ||
+      event.senderFrame !== event.sender.mainFrame ||
+      event.senderFrame.url !== `${ORIGIN}/index.html`
+    ) {
       throw new Error('Request is outside the Bank Monitor window.');
     }
     return handler(value);
@@ -139,6 +195,49 @@ function installHandlers() {
     ledger.setPhoneName(phoneSerial, name);
     return snapshot();
   });
+  register('save-account-pin', async ({ phoneSerial, paymentAccountId, baseUrl, pin }) => {
+    const account = linkedAccount(phoneSerial);
+    if (account.paymentAccountId !== paymentAccountId || account.baseUrl !== baseUrl) {
+      throw new Error('The phone’s paired account changed. Reopen its PIN settings.');
+    }
+    if (pin === null) {
+      ledger.setEncryptedAccountPin(account, undefined);
+      return snapshot();
+    }
+    if (typeof pin !== 'string' || !/^\d{1,16}$/.test(pin)) throw new Error('Enter the PIN using digits only.');
+
+    const prior = ledger.encryptedAccountPin(account);
+    let encrypted;
+    try {
+      if (
+        !(await safeStorage.isAsyncEncryptionAvailable()) ||
+        (process.platform === 'linux' &&
+          !/^(?:gnome_libsecret|kwallet[56]?)$/.test(safeStorage.getSelectedStorageBackend()))
+      ) {
+        throw new Error('Credential storage is unavailable.');
+      }
+      encrypted = (await safeStorage.encryptStringAsync(pin)).toString('base64');
+    } catch {
+      throw new Error('Unlock your computer’s credential store before saving the PIN.');
+    }
+    const current = ledger.pairingFor(phoneSerial);
+    if (
+      current?.paymentAccountId !== paymentAccountId ||
+      current.baseUrl !== baseUrl ||
+      ledger.encryptedAccountPin(account) !== prior
+    ) {
+      throw new Error('The PIN or paired account changed. Reopen its PIN settings.');
+    }
+    ledger.setEncryptedAccountPin(account, encrypted);
+    return snapshot();
+  });
+  register('save-account-note', ({ baseUrl, paymentAccountId, notes }) => {
+    if (baseUrl !== ledger.state.settings.baseUrl || !accountNoteOptions().has(paymentAccountId)) {
+      throw new Error('Choose a bank account from the current MyanFlix connection.');
+    }
+    ledger.setAccountNote({ baseUrl, paymentAccountId }, notes);
+    return snapshot();
+  });
   register('refresh-accounts', async () => {
     await refreshAccounts();
     return snapshot();
@@ -149,22 +248,33 @@ function installHandlers() {
     const nextToken = entered || (baseUrl === ledger.state.settings.baseUrl ? token : undefined);
     if (!nextToken || nextToken.length < 32) throw new Error('Enter the Bank Monitor token from your MyanFlix server.');
     const settings = ledger.state.settings;
-    if (baseUrl !== settings.baseUrl && ledger.state.rows.some(row => row.baseUrl === settings.baseUrl &&
-        (row.status === 'queued' || row.status === 'needs-receipt' || row.detailsPending ||
-         (row.evidence && !row.evidenceUploaded && row.screenshotWanted !== false)))) {
+    if (
+      baseUrl !== settings.baseUrl &&
+      ledger.state.rows.some(
+        row =>
+          row.baseUrl === settings.baseUrl &&
+          (row.status === 'queued' ||
+            row.status === 'needs-receipt' ||
+            row.detailsPending ||
+            (row.evidence && !row.evidenceUploaded && row.screenshotWanted !== false)),
+      )
+    ) {
       throw new Error('Finish the existing queue before changing the API address.');
     }
     let tokenEncrypted = settings.tokenEncrypted;
     if (entered) {
-      if ((process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text') ||
-          !await safeStorage.isAsyncEncryptionAvailable()) {
+      if (
+        (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text') ||
+        !(await safeStorage.isAsyncEncryptionAvailable())
+      ) {
         throw new Error('Unlock your system credential store before saving the token.');
       }
       tokenEncrypted = (await safeStorage.encryptStringAsync(entered)).toString('base64');
     }
     const nextAccounts = await new Server(baseUrl, settings.monitorSerial, nextToken).accounts();
     ledger.updateSettings({
-      baseUrl, tokenEncrypted,
+      baseUrl,
+      tokenEncrypted,
       pairings: baseUrl !== settings.baseUrl ? [] : settings.pairings,
     });
     token = nextToken;
@@ -177,24 +287,29 @@ function installHandlers() {
     void sync(true);
     return snapshot();
   });
-  register('pair', ({ phoneSerial, paymentAccountId }) => withPhone(phoneSerial, async () => {
-    const generation = syncGeneration;
-    await refreshAccounts();
-    const selected = accounts.find(row => row.id === paymentAccountId);
-    if (!selected) throw new Error('Choose an active KPay receiving account from the server.');
-    const current = await currentUsb(phoneSerial);
-    if (generation !== syncGeneration) throw new Error('MyanFlix connection changed. Choose the receiving account again.');
-    const currentSettings = ledger.state.settings;
-    const prior = ledger.pairingFor(phoneSerial);
-    ledger.pairAccount({
-      phoneSerial, model: current.model, paymentAccountId: selected.id,
-      baseUrl: currentSettings.baseUrl,
-      accountLabel: [selected.subname, selected.accountName].filter(Boolean).join(' · ') || selected.type,
-    });
-    if (prior?.paymentAccountId !== selected.id) keepAwake.delete(phoneSerial);
-    void sync();
-    return snapshot();
-  }));
+  register('pair', ({ phoneSerial, paymentAccountId }) =>
+    withPhone(phoneSerial, async () => {
+      const generation = syncGeneration;
+      await refreshAccounts();
+      const selected = accounts.find(row => row.id === paymentAccountId);
+      if (!selected) throw new Error('Choose an active KPay receiving account from the server.');
+      const current = await currentUsb(phoneSerial);
+      if (generation !== syncGeneration)
+        throw new Error('MyanFlix connection changed. Choose the receiving account again.');
+      const currentSettings = ledger.state.settings;
+      const prior = ledger.pairingFor(phoneSerial);
+      ledger.pairAccount({
+        phoneSerial,
+        model: current.model,
+        paymentAccountId: selected.id,
+        baseUrl: currentSettings.baseUrl,
+        accountLabel: [selected.subname, selected.accountName].filter(Boolean).join(' · ') || selected.type,
+      });
+      if (prior?.paymentAccountId !== selected.id) keepAwake.delete(phoneSerial);
+      void sync();
+      return snapshot();
+    }),
+  );
   register('set-monitoring', value => {
     monitoring = value === true;
     if (!monitoring) keepAwake.clear();
@@ -206,20 +321,24 @@ function installHandlers() {
   });
   register('rematch', async id => {
     const row = ledger.state.rows.find(entry => entry.id === id);
-    if (!row || !['stored', 'ambiguous'].includes(row.status)) throw new Error('Only stored payments awaiting a match can be checked again.');
+    if (!row || !['stored', 'ambiguous'].includes(row.status))
+      throw new Error('Only stored payments awaiting a match can be checked again.');
     ledger.updateRows(new Map([[id, { detailsPending: true, nextAttempt: 0 }]]));
     await sync(true);
     return snapshot();
   });
   register('add-receipts', ({ phoneSerial, text: value }) => {
     const account = linkedAccount(phoneSerial);
-    if (typeof value !== 'string' || value.length > 800_000) throw new Error('Paste up to 500 KPay receipts at a time.');
+    if (typeof value !== 'string' || value.length > 800_000)
+      throw new Error('Paste up to 500 KPay receipts at a time.');
     const blocks = value.trim().split(/\r?\n[ \t]*\r?\n/);
     if (blocks.length > 500 || !value.trim()) throw new Error('Paste one or more receipts separated by blank lines.');
     const entries = blocks.map((text, index) => {
       const result = parseReceipt(text);
       if (!result?.incoming || result.multipleCodes || !ready(result)) {
-        throw new Error(`Receipt ${index + 1} needs one incoming Txn ID, amount and bank time. No receipts were added.`);
+        throw new Error(
+          `Receipt ${index + 1} needs one incoming Txn ID, amount and bank time. No receipts were added.`,
+        );
       }
       const { incoming, multipleCodes, ...fields } = result;
       return { fields, source: 'Receipt text' };
@@ -228,27 +347,33 @@ function installHandlers() {
     void sync();
     return snapshot();
   });
-  register('capture-receipt', ({ id, phoneSerial }) => withPhone(phoneSerial, async () => {
-    const account = linkedAccount(phoneSerial);
-    if (id != null) {
-      const row = ledger.state.rows.find(item => item.id === id);
-      if (!row || (row.status !== 'needs-receipt' && (row.status !== 'rejected' || row.transactionId)) ||
+  register('capture-receipt', ({ id, phoneSerial }) =>
+    withPhone(phoneSerial, async () => {
+      const account = linkedAccount(phoneSerial);
+      if (id != null) {
+        const row = ledger.state.rows.find(item => item.id === id);
+        if (
+          !row ||
+          (row.status !== 'needs-receipt' && (row.status !== 'rejected' || row.transactionId)) ||
           row.phoneSerial !== account.phoneSerial ||
-          row.paymentAccountId !== account.paymentAccountId || row.baseUrl !== account.baseUrl) {
-        throw new Error('Connect the phone and account from this payment alert.');
+          row.paymentAccountId !== account.paymentAccountId ||
+          row.baseUrl !== account.baseUrl
+        ) {
+          throw new Error('Connect the phone and account from this payment alert.');
+        }
       }
-    }
-    await currentUsb(phoneSerial);
-    const { fields, png } = await phone.captureReceipt(account.phoneSerial);
-    if (png.length > MAX_SCREENSHOT) throw new Error('The phone image is too large to attach.');
-    requireVisibleImage(png);
-    receiptCache = { id: randomUUID(), account, paymentId: id, fields, png };
-    return {
-      id: receiptCache.id,
-      fields,
-      image: `data:image/png;base64,${png.toString('base64')}`,
-    };
-  }));
+      await currentUsb(phoneSerial);
+      const { fields, png } = await phone.captureReceipt(account.phoneSerial);
+      if (png.length > MAX_SCREENSHOT) throw new Error('The phone image is too large to attach.');
+      requireVisibleImage(png);
+      receiptCache = { id: randomUUID(), account, paymentId: id, fields, png };
+      return {
+        id: receiptCache.id,
+        fields,
+        image: `data:image/png;base64,${png.toString('base64')}`,
+      };
+    }),
+  );
   register('save-receipt', input => {
     if (input.captureId) {
       if (!receiptCache || receiptCache.id !== input.captureId || receiptCache.paymentId !== input.id) {
@@ -288,8 +413,9 @@ async function currentUsb(serial) {
 }
 
 function connectedDevice(serial, transportId) {
-  return phoneStatus.phones.find(item =>
-    item.serial === serial && item.transportId === transportId && item.state === 'device');
+  return phoneStatus.phones.find(
+    item => item.serial === serial && item.transportId === transportId && item.state === 'device',
+  );
 }
 
 async function readNotifications({ serial, transportId }) {
@@ -300,8 +426,10 @@ async function readNotifications({ serial, transportId }) {
     const device = connectedDevice(serial, transportId);
     if (!device || !monitoring) return;
     const current = ledger.pairingFor(serial);
-    if (baseUrl === ledger.state.settings.baseUrl &&
-        (!account || account.paymentAccountId === current?.paymentAccountId)) {
+    if (
+      baseUrl === ledger.state.settings.baseUrl &&
+      (!account || account.paymentAccountId === current?.paymentAccountId)
+    ) {
       ledger.ingestAlerts(current ?? { phoneSerial: serial }, events);
     }
     device.label = hidden ? 'Some KPay alerts are hidden' : 'Reading KPay alerts over USB';
@@ -319,25 +447,40 @@ async function readNotifications({ serial, transportId }) {
 }
 
 function awaitsScreenshot(row, account) {
-  return row.phoneSerial === account.phoneSerial && row.paymentAccountId === account.paymentAccountId &&
-    row.baseUrl === account.baseUrl && row.source === 'Phone alert' && !row.conflictingKey &&
+  return (
+    row.phoneSerial === account.phoneSerial &&
+    row.paymentAccountId === account.paymentAccountId &&
+    row.baseUrl === account.baseUrl &&
+    row.source === 'Phone alert' &&
+    !row.conflictingKey &&
     (row.txCode || (row.amount && row.occurredAt) || row.postedAt) &&
-    !row.evidence && !row.evidenceUploaded && row.screenshotWanted !== false &&
-    ['needs-receipt', 'queued', 'stored', 'matched', 'ambiguous'].includes(row.status);
+    !row.evidence &&
+    !row.evidenceUploaded &&
+    row.screenshotWanted !== false &&
+    ['needs-receipt', 'queued', 'stored', 'matched', 'ambiguous'].includes(row.status)
+  );
 }
 
 function scheduleReceiptCapture({ serial, transportId }) {
   const previous = receiptChecks.get(serial);
   const check = previous?.transportId === transportId ? previous : undefined;
   const account = ledger.pairingFor(serial);
-  if (check?.running || check?.retryAt > Date.now() || !account ||
-      !ledger.state.rows.some(row => awaitsScreenshot(row, account))) return;
+  if (
+    check?.running ||
+    check?.retryAt > Date.now() ||
+    !account ||
+    !ledger.state.rows.some(row => awaitsScreenshot(row, account))
+  )
+    return;
   const active = { running: true, transportId, label: 'Checking KPay receipts' };
   receiptChecks.set(serial, active);
   const samePhone = () => {
     const current = ledger.pairingFor(serial);
-    return connectedDevice(serial, transportId) && current?.baseUrl === account.baseUrl &&
-      current.paymentAccountId === account.paymentAccountId;
+    return (
+      connectedDevice(serial, transportId) &&
+      current?.baseUrl === account.baseUrl &&
+      current.paymentAccountId === account.paymentAccountId
+    );
   };
   const shouldCapture = () => monitoring && samePhone();
   void withPhone(serial, async () => {
@@ -355,9 +498,19 @@ function scheduleReceiptCapture({ serial, transportId }) {
       if (!receipt || !shouldCapture()) return;
       const { id, fields, png, historyVerified } = receipt;
       const row = ledger.state.rows.find(item => item.id === id);
-      if (!row || !awaitsScreenshot(row, account) || !receiptMatches(row, fields, historyVerified) || png.length > MAX_SCREENSHOT) return;
+      if (
+        !row ||
+        !awaitsScreenshot(row, account) ||
+        !receiptMatches(row, fields, historyVerified) ||
+        png.length > MAX_SCREENSHOT
+      )
+        return;
       const key = keyFor(account.paymentAccountId, fields.txCode);
-      if (!row.txCode && ledger.state.rows.some(item => item.id !== id && item.baseUrl === account.baseUrl && item.key === key)) return;
+      if (
+        !row.txCode &&
+        ledger.state.rows.some(item => item.id !== id && item.baseUrl === account.baseUrl && item.key === key)
+      )
+        return;
       requireVisibleImage(png);
       const evidence = digest(serial, fields.txCode, png.toString('base64'));
       ledger.saveEvidence(evidence, png);
@@ -369,7 +522,9 @@ function scheduleReceiptCapture({ serial, transportId }) {
     } finally {
       if (receiptChecks.get(serial) === active) {
         receiptChecks.set(serial, {
-          transportId, scan, retryAt: saved || scan.fastRetry ? 0 : Date.now() + RECEIPT_RETRY,
+          transportId,
+          scan,
+          retryAt: saved || scan.fastRetry ? 0 : Date.now() + RECEIPT_RETRY,
           cursor: saved ? 0 : cursor + 1,
           label: saved ? 'Receipt captured' : label,
         });
@@ -391,13 +546,129 @@ function scheduleTap({ serial, transportId }) {
       if (!readyToTap()) return;
       tap.label = await phone.keepScreenAwake(serial, transportId, readyToTap);
     } catch (error) {
-      tap.label = error instanceof phone.ReceiptScreenError && error.message.includes('locked or asleep')
-        ? 'Unlock the phone to resume taps' : 'Waiting for a clear KPay screen';
+      tap.label =
+        error instanceof phone.ReceiptScreenError && error.message.includes('locked or asleep')
+          ? 'Unlock the phone to resume taps'
+          : 'Waiting for a clear KPay screen';
     } finally {
       tap.running = false;
       tap.nextAt = Date.now() + TAP_INTERVAL;
     }
   });
+}
+
+function schedulePayout({ serial, transportId }) {
+  const account = ledger.pairingFor(serial);
+
+  if (!token || !account) return;
+  let pending = ledger.payoutFor(serial);
+  if (pending && (pending.baseUrl !== account.baseUrl || pending.paymentAccountId !== account.paymentAccountId)) {
+    return;
+  }
+  const previous = payoutChecks.get(serial);
+  if (previous?.running || previous?.nextAt > Date.now()) return;
+  const check = { label: previous?.label, running: true, attemptId: previous?.attemptId, scan: previous?.scan };
+  payoutChecks.set(serial, check);
+  const active = () =>
+    monitoring &&
+    connectedDevice(serial, transportId) &&
+    ledger.pairingFor(serial)?.paymentAccountId === account.paymentAccountId &&
+    ledger.state.settings.baseUrl === account.baseUrl;
+  void (async () => {
+    try {
+      if (!active()) return;
+      const api = server();
+      if (!pending?.reportPending && !pending?.evidence) {
+        const job = await api.claimPayout(account.paymentAccountId);
+        if (!active()) return;
+        if (job) {
+          check.label = 'Checking a KBZPay payout';
+          let reason;
+          let stage;
+          try {
+            const request = {
+              ...job,
+              accountLabel: account.accountLabel,
+              paymentAccountId: account.paymentAccountId,
+              phoneModel: account.model,
+              hasAccountNotes: Boolean(ledger.accountNote(account)),
+            };
+            stage = await withPhone(serial, () => phone.stagePayout(serial, transportId, request, active));
+          } catch (error) {
+            reason =
+              error instanceof phone.PayoutCheckError ? error.message : 'The KBZPay screen could not be verified.';
+          }
+          // If USB drops after the confirmation tap, keep waiting for the receipt.
+          if (reason && !active()) reason = 'The phone disconnected or monitoring paused during the payout check.';
+          pending = {
+            ...job,
+            paymentAccountId: account.paymentAccountId,
+            baseUrl: account.baseUrl,
+            readyAt: stage?.readyAt ?? Date.now(),
+            reportPending: true,
+            reason,
+          };
+          ledger.setPayout(serial, pending);
+          if (stage?.pinPromptVisible) check.label = WAITING_FOR_PIN;
+        } else if (!pending) {
+          const receiptJob = await api.payoutWaitingForReceipt(account.paymentAccountId);
+          if (!receiptJob || !active()) return;
+          pending = { ...receiptJob, paymentAccountId: account.paymentAccountId, baseUrl: account.baseUrl };
+          ledger.setPayout(serial, pending);
+        }
+      }
+      if (pending.reportPending) {
+        await api.reportPayout(pending.id, pending.reason);
+        if (pending.reason) {
+          check.label = pending.reason;
+          ledger.setPayout(serial, undefined);
+          return;
+        }
+        pending = { ...pending, reportPending: false };
+        ledger.setPayout(serial, pending);
+      }
+      if (check.attemptId !== pending.id) {
+        check.attemptId = pending.id;
+        check.scan = {};
+      }
+      if (!pending.evidence && active()) {
+        const result = await withPhone(serial, () =>
+          phone.capturePayoutReceipt(serial, pending, active, check.scan, PAYOUT_RECEIPT_WINDOW),
+        ).catch(() => undefined);
+        if (result?.pinPromptVisible) {
+          if (check.label !== WAITING_FOR_PIN) phone.logPayoutPinPrompt(result);
+          check.label = WAITING_FOR_PIN;
+          return;
+        }
+        if (result?.png && result.png.length <= MAX_SCREENSHOT) {
+          requireVisibleImage(result.png);
+          const evidence = digest('payout', pending.id, result.txCode);
+          ledger.saveEvidence(evidence, result.png);
+          pending = { ...pending, evidence, txCode: result.txCode };
+          ledger.setPayout(serial, pending);
+        }
+      }
+      if (pending.evidence) {
+        await api.savePayoutReceipt(pending.id, pending.txCode, ledger.evidenceFile(pending.evidence));
+        check.label = 'Payout receipt saved';
+        ledger.setPayout(serial, undefined);
+      } else if (check.scan.reviewNeeded || check.scan.pages >= 8) {
+        check.label = 'Payout receipt needs review · open the matching outgoing receipt on the phone';
+      } else {
+        check.label =
+          pending.readyAt + PAYOUT_RECEIPT_WINDOW > Date.now()
+            ? 'Payout prepared · waiting for the KBZPay receipt'
+            : 'Checking KBZPay History for the payout receipt';
+      }
+    } catch (error) {
+      if (error.status === 404 && !pending) return;
+      if (error.status === 409 && pending?.reportPending) ledger.setPayout(serial, undefined);
+      check.label = 'Payout check paused · check the MyanFlix connection';
+    } finally {
+      check.running = false;
+      check.nextAt = Date.now() + PAYOUT_POLL_INTERVAL;
+    }
+  })();
 }
 
 async function checkPhones() {
@@ -413,7 +684,9 @@ async function checkPhones() {
   if (!monitoring) return;
   for (const device of phoneStatus.phones.filter(item => item.state === 'device')) {
     const { serial, transportId } = device;
-    const before = previous.find(item => item.serial === serial && item.transportId === transportId && item.state === 'device');
+    const before = previous.find(
+      item => item.serial === serial && item.transportId === transportId && item.state === 'device',
+    );
     if (before) {
       device.label = before.label;
       device.listening = before.listening;
@@ -422,22 +695,36 @@ async function checkPhones() {
       notificationReads.set(serial, transportId);
       void readNotifications(device);
     }
-    scheduleTap(device);
-    scheduleReceiptCapture(device);
+    schedulePayout(device);
+    const payout = ledger.payoutFor(serial);
+    if (!payout || (!payout.reportPending && payout.readyAt + PAYOUT_RECEIPT_WINDOW <= Date.now())) {
+      scheduleTap(device);
+      scheduleReceiptCapture(device);
+    }
   }
 }
 
 async function sync(force = false) {
   if (activeSync || !token || (!force && !monitoring)) return;
   const baseUrl = ledger.state.settings.baseUrl;
-  const rows = ledger.state.rows.filter(row => row.baseUrl === baseUrl && (
-    row.status === 'queued' || row.detailsPending ||
-    (row.evidence && row.screenshotWanted && !row.evidenceUploaded)
-  ));
+  const rows = ledger.state.rows.filter(
+    row =>
+      row.baseUrl === baseUrl &&
+      (row.status === 'queued' ||
+        row.detailsPending ||
+        (row.evidence && row.screenshotWanted && !row.evidenceUploaded)),
+  );
   const now = Date.now();
-  const tracked = force || now >= nextStatusRefresh ? ledger.state.rows.filter(row =>
-    row.baseUrl === baseUrl && row.transactionId && row.key && ['stored', 'ambiguous', 'matched'].includes(row.status)
-  ) : [];
+  const tracked =
+    force || now >= nextStatusRefresh
+      ? ledger.state.rows.filter(
+          row =>
+            row.baseUrl === baseUrl &&
+            row.transactionId &&
+            row.key &&
+            ['stored', 'ambiguous', 'matched'].includes(row.status),
+        )
+      : [];
   if (!force && !tracked.length && !rows.some(row => row.nextAttempt <= now)) return;
   if (force && rows.length) ledger.updateRows(new Map(rows.map(row => [row.id, { nextAttempt: 0 }])));
   const generation = syncGeneration;
@@ -465,11 +752,16 @@ async function sync(force = false) {
 function openWindow() {
   window = new BrowserWindow({
     title: 'MyanFlix Bank Monitor',
-    width: 1220, height: 800, minWidth: 820, minHeight: 580,
+    width: 1220,
+    height: 800,
+    minWidth: 820,
+    minHeight: 580,
     backgroundColor: '#f5f7fa',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true,
-      sandbox: true, nodeIntegration: false,
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
     },
   });
   window.webContents.on('will-navigate', event => event.preventDefault());
@@ -479,9 +771,14 @@ function openWindow() {
 
 async function launch() {
   ledger = new Ledger(app.getPath('userData'));
+
   const envApi = baseUrlOf(process.env.BANK_MONITOR_API_URL ?? 'http://localhost:3001/api');
-  if (process.env.BANK_MONITOR_API_URL && ledger.state.rows.length === 0 &&
-      !ledger.state.settings.pairings.length && !ledger.state.settings.tokenEncrypted) {
+  if (
+    process.env.BANK_MONITOR_API_URL &&
+    ledger.state.rows.length === 0 &&
+    !ledger.state.settings.pairings.length &&
+    !ledger.state.settings.tokenEncrypted
+  ) {
     ledger.updateSettings({ baseUrl: envApi });
   }
   token = ledger.state.settings.baseUrl === envApi ? process.env.BANK_MONITOR_TOKEN : undefined;
@@ -516,11 +813,17 @@ async function launch() {
 }
 
 if (app.requestSingleInstanceLock()) {
-  app.on('second-instance', () => { if (window?.isMinimized()) window.restore(); window?.focus(); });
-  app.whenReady().then(launch).catch(error => {
-    dialog.showErrorBox('Bank Monitor could not start', error.message);
-    app.quit();
+  app.on('second-instance', () => {
+    if (window?.isMinimized()) window.restore();
+    window?.focus();
   });
+  app
+    .whenReady()
+    .then(launch)
+    .catch(error => {
+      dialog.showErrorBox('Bank Monitor could not start', error.message);
+      app.quit();
+    });
   app.on('window-all-closed', () => app.quit());
 } else {
   app.quit();

@@ -7,6 +7,32 @@ const { test } = require('node:test');
 const { _electron } = require('playwright');
 const { notificationDump } = require('./android-notification-fixture.cjs');
 
+test('Electron enters 1 in an isolated dummy input', { timeout: 15_000 }, async () => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'myanflix-bank-input-test-'));
+  const entry = path.join(temporary, 'main.cjs');
+  fs.writeFileSync(entry, `
+const { app, BrowserWindow } = require('electron');
+app.whenReady().then(() => {
+  const window = new BrowserWindow({ show: false });
+  return window.loadURL('about:blank');
+});
+`);
+
+  let app;
+  try {
+    app = await _electron.launch({ args: [entry, '--user-data-dir=' + path.join(temporary, 'profile')] });
+    const testPage = await app.firstWindow();
+    await testPage.setContent('<label>Test input <input inputmode="numeric"></label>');
+    const input = testPage.getByRole('textbox', { name: 'Test input' });
+    assert.equal(await input.inputValue(), '');
+    await input.fill('1');
+    assert.equal(await input.inputValue(), '1');
+  } finally {
+    await app?.close();
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+});
+
 test('Electron opens KPay History and uploads a burst of receipts across two USB phones', { timeout: 75_000 }, async t => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'myanflix-bank-electron-'));
   t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));

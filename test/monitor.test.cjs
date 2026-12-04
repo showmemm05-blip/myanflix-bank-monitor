@@ -7,7 +7,9 @@ const { Ledger } = require('../app/ledger.cjs');
 const { digest, historyTime, manualFields, parseReceipt, receiptMatches } = require('../app/payments.cjs');
 const { baseUrlOf, ServerError } = require('../app/server.cjs');
 const { flush, refreshStatuses } = require('../app/sync.cjs');
-const { inspectKPayScreen, blankPoint } = require('../app/phone.cjs');
+const { inspectKPayScreen, blankPoint, sameRecipient, kyatMinor, walletRegions, payoutHistoryTargets,
+  verifiedCheckoutButton, isPayoutPinPrompt, payoutKeypadDetails } = require('../app/phone.cjs');
+const { historyXML } = require('./android-receipt-fixture.cjs');
 
 const account = {
   phoneSerial: 'USB-SAMSUNG', paymentAccountId: '84c79ee2-026b-4218-8595-fc8c4aefcf06',
@@ -160,6 +162,123 @@ test('automatic taps pick a blank spot and skip screens covered by controls or o
   assert.equal(blankPoint(inspectKPayScreen(xml.replace('</hierarchy>', `${overlay}</hierarchy>`))), undefined);
 });
 
+test('payout checks require both the recipient name and the verified number or masked suffix', () => {
+  assert.equal(sameRecipient('Sample Recipient(*******1234)', 'sample  recipient', '09123451234'), true);
+  assert.equal(sameRecipient('Sample Recipient (+95 9123451234)', 'Sample Recipient', '09123451234'), true);
+  assert.equal(sameRecipient('Other Person(*******1234)', 'Sample Recipient', '09123451234'), false);
+  assert.equal(sameRecipient('Sample Recipient(*******5678)', 'Sample Recipient', '09123451234'), false);
+  assert.equal(sameRecipient('Sample Recipient', 'Sample Recipient', '09123451234'), false);
+  assert.equal(kyatMinor('၁,၀၀၀.၂၀'), 100020);
+  assert.equal(kyatMinor('1,000.02'), 100002);
+  assert.equal(kyatMinor('****'), null);
+});
+
+test('KBZPay checkout requires the requested amount and a selected balance covering the total with fees', () => {
+  const node = (id, text = '') => ({ 'resource-id': `com.kbzbank.kpaycustomer:id/${id}`, text, enabled: 'true' });
+  const title = node('tv_title', 'Transfer To Sample Recipient');
+  const original = node('timeTextView', '1,000.00 Ks');
+  const fee = node('timeTextView', '25.00 Ks');
+  const total = node('tv_amount', '1,025.00');
+  const unit = node('tv_amount_unit', 'Ks');
+  const selected = node('iv_selected');
+  const balance = node('tv_subtitle', '(Available Balance: ၁,၀၂၅.၀၀ Ks)');
+  const confirm = { ...node('confirm', 'Confirm Payment'), class: 'android.widget.Button', clickable: 'true', bounds: '[10,120][90,160]' };
+  const rows = [
+    [title, total, unit],
+    [node('nameTextView', 'Original Amount'), original],
+    [node('nameTextView', 'Service Fee'), fee],
+    [selected, node('tv_title', 'Balance'), balance],
+    [confirm],
+  ];
+  const screen = { nodes: rows.flat(), parents: new Map(rows.flatMap(row => row.map(child => [child, row]))) };
+  const check = () => verifiedCheckoutButton(screen, { amount: '1000.00', recipientName: 'Sample Recipient' });
+  assert.equal(check(), confirm);
+  for (const [target, patch, message] of [
+    [title, { text: 'Transfer To Other Person' }, /recipient/],
+    [original, { text: '1,001.00 Ks' }, /amount or service fee/],
+    [fee, { text: '?' }, /amount or service fee/],
+    [total, { text: '1,000.00' }, /amount or service fee/],
+    [unit, { text: 'USD' }, /amount or service fee/],
+    [balance, { text: '(Available Balance: 1,024.99 Ks)' }, /too low/],
+    [balance, { text: '(Available Balance: ******)' }, /could not be verified/],
+    [selected, { enabled: 'false' }, /payment method/],
+    [confirm, { clickable: 'false' }, /Confirm Payment button/],
+  ]) {
+    const saved = { ...target };
+    Object.assign(target, patch);
+    assert.throws(check, message);
+    Object.assign(target, saved);
+  }
+});
+
+test('outgoing receipt parsing is distinct from the incoming receipt queue', () => {
+  const sent = 'Transfer To\nSample Recipient\nTxn ID: KBZ123456\n1000.00 Ks\n03/12/2026 10:00:00';
+  assert.equal(parseReceipt(sent), null);
+  assert.equal(parseReceipt(sent, 'sent').txCode, 'KBZ123456');
+  assert.equal(parseReceipt(sent.replace('Transfer To', 'Transfer From'), 'sent'), null);
+  assert.equal(parseReceipt(sent + '\nEnter PIN', 'sent'), null);
+});
+
+test('payout PIN detection requires the checkout prompt, PIN field, and keypad', () => {
+  const node = (id, attributes = {}) => ({ 'resource-id': `com.kbzbank.kpaycustomer:id/${id}`, enabled: 'true', ...attributes });
+  const title = node('tv_title_info', { text: 'Please enter your payment PIN' });
+  const input = node('edit_pin', { class: 'android.widget.EditText', enabled: 'false', password: 'false' });
+  const keypad = node('virtualKeyboardView');
+  assert.equal(isPayoutPinPrompt([title, input, keypad]), true);
+  assert.equal(isPayoutPinPrompt([title, input]), false);
+  assert.equal(isPayoutPinPrompt([title, keypad]), false);
+  assert.equal(isPayoutPinPrompt([{ ...title, text: 'Confirm Payment' }, input, keypad]), false);
+  assert.equal(isPayoutPinPrompt([node('login_password', { password: 'true' })]), false);
+});
+
+test('payout keypad diagnostics include only control metadata and digit labels', () => {
+  const keypad = { 'resource-id': 'com.kbzbank.kpaycustomer:id/virtualKeyboardView', class: 'android.widget.RelativeLayout',
+    enabled: 'true', clickable: 'false' };
+  const field = { 'resource-id': 'com.kbzbank.kpaycustomer:id/edit_pin', class: 'android.widget.EditText',
+    enabled: 'false', clickable: 'true', text: 'sample PIN field value' };
+  const one = { text: '1', class: 'android.widget.TextView', enabled: 'true', clickable: 'true', bounds: '[10,10][20,20]' };
+  const two = { 'content-desc': '၂', class: 'android.widget.TextView', enabled: 'true', clickable: 'false' };
+  const outside = { ...one, text: '3' };
+  const parents = new Map([[one, keypad], [two, keypad]]);
+  assert.deepEqual(payoutKeypadDetails({ nodes: [keypad, field, one, two, outside], parents }), {
+    keypad: { resourceId: 'virtualKeyboardView', class: 'android.widget.RelativeLayout', enabled: true, clickable: false },
+    pinField: { resourceId: 'edit_pin', class: 'android.widget.EditText', enabled: false, clickable: true },
+    digitLabels: ['1', '2'], digitClasses: ['android.widget.TextView'], enabledDigits: 2, clickableDigits: 1,
+  });
+});
+
+test('wallet recognition locates the separate amount and decimal inside the visible wallet card', () => {
+  const hierarchy = [
+    '  Content{1 V.E...... ........ 0,0-1000,2000}',
+    '    Scroll{2 V.E...... ........ 0,240-1000,1500}',
+    '      Card{3 V.E...... ........ 10,20-990,250 app:id/con_balance}',
+    '        Text{4 V.ED..... ........ 350,50-560,160 app:id/ht_count}',
+    '        Text{5 V.ED..... ........ 580,60-630,115 app:id/ht_count_decimal}',
+    '        Text{6 V.ED..... ........ 720,140-900,175 app:id/tvTotalBalanceValue}',
+  ].join('\n');
+  const result = walletRegions(hierarchy, 1000, 2000).map(region => region.split(',').map(Number));
+  assert.deepEqual(result, [[.36, 1 - 420 / 2000, .21, .055], [.59, 1 - 375 / 2000, .05, .0275]]);
+  assert.deepEqual(walletRegions(hierarchy.replace('Text{5 V.', 'Text{5 I.'), 1000, 2000), []);
+});
+
+test('payout History finds only transfers to recipients for the right amount and time', () => {
+  const xml = historyXML([
+    { amount: 1_000, time: '09:05:00' },
+    { amount: 1_000, time: '09:12:00' },
+    { amount: 1_000, time: '09:20:00' },
+    { amount: 2_000, time: '09:15:00' },
+  ]).replaceAll('Transfer From', 'Transfer To')
+    .replaceAll('+1000.00', '-1,000.00').replace('+2000.00', '-2,000.00');
+  const window = 15 * 60_000;
+  const job = { amount: '1000.00', readyAt: Date.parse('2026-11-30T02:40:00Z') };
+  const both = payoutHistoryTargets(inspectKPayScreen(xml), job, window);
+  assert.equal(both.length, 2);
+  const withIncoming = xml.replace('Transfer To', 'Transfer From').replace('-1,000.00', '+1,000.00');
+  const strict = payoutHistoryTargets(inspectKPayScreen(withIncoming), job, 9 * 60_000);
+  assert.equal(strict.length, 1);
+  assert.equal(strict[0].payment.occurredAt, '2026-11-30T02:42:00.000Z');
+});
+
 test('desktop notification capture keeps an entire burst and ignores unrelated notifications', t => {
   const { notificationDump } = require('./android-notification-fixture.cjs');
   const { parseNotifications } = require('../app/notifications.cjs');
@@ -257,4 +376,24 @@ test('an existing desktop pairing migrates and adding a second keeps both accoun
   assert.equal(restored.state.rows.length, 2);
   assert.notEqual(restored.state.rows[0].key, restored.state.rows[1].key);
   assert.deepEqual(new Set(restored.state.rows.map(row => row.paymentAccountId)), new Set([account.paymentAccountId, second.paymentAccountId]));
+});
+
+test('account notes persist by bank account and server across phone re-pairing', t => {
+  const ledger = openLedger(t);
+  const otherServer = { ...account, baseUrl: 'https://other.example.test/api' };
+  const replacementPhone = { ...account, phoneSerial: 'REPLACEMENT-SAMSUNG' };
+  assert.equal(ledger.accountNote(account), '');
+
+  ledger.setAccountNote(account, '  Evening shift\nDeposits  ');
+  ledger.setAccountNote(otherServer, 'Other server');
+  ledger.pairAccount(replacementPhone);
+  assert.throws(() => ledger.setAccountNote(account, 'a'.repeat(1001)), /1,000 characters/);
+
+  const restored = new Ledger(ledger.directory);
+  assert.equal(restored.accountNote(replacementPhone), 'Evening shift\nDeposits');
+  assert.equal(restored.accountNote(otherServer), 'Other server');
+  restored.setAccountNote(replacementPhone, '   ');
+  const cleared = new Ledger(ledger.directory);
+  assert.equal(cleared.accountNote(account), '');
+  assert.equal(cleared.accountNote(otherServer), 'Other server');
 });

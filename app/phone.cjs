@@ -1,4 +1,5 @@
 const path = require('node:path');
+const { app } = require('electron');
 const os = require('node:os');
 const fs = require('node:fs');
 const { execFile } = require('node:child_process');
@@ -7,16 +8,20 @@ const { promisify } = require('node:util');
 const { SaxesParser } = require('saxes');
 const { digest, parseReceipt, ready, receiptMatches, receiptTimeMatches, historyTime } = require('./payments.cjs');
 const { KPAY, parseNotifications } = require('./notifications.cjs');
-
+const { Ledger } = require('./ledger.cjs');
 const exec = promisify(execFile);
 const HISTORY = /^(?:transaction history|transactions|history|ငွေလွှဲမှတ်တမ်း|ငွေစာရင်းမှတ်တမ်း|မှတ်တမ်း)$/iu;
-const SENSITIVE = /\b(?:otp|pin|password|passcode|confirm|verify|log\s*in|sign\s*in|unlock)\b|dialog|popup|edittext|permission|စကားဝှက်|အတည်ပြု/iu;
+const SENSITIVE =
+  /\b(?:otp|pin|password|passcode|confirm|verify|log\s*in|sign\s*in|unlock)\b|dialog|popup|edittext|permission|စကားဝှက်|အတည်ပြု/iu;
 const DIRECTORY = '/data/local/tmp/myanflix-bank-screen.xml';
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
 const HISTORY_FIELDS = new Set(['tv_trans_type', 'tv_trans_time', 'tv_money']);
 const HOME_ACTIVITY = '.MainActivityNew';
 const HISTORY_ACTIVITY = '.RecordActivity';
 const RECEIPT_ACTIVITY = '.HistoryDetailActivity';
+const TRANSFER_ACTIVITY = '.TransferActivity';
+const TRANSFER_FORM_ACTIVITY = '.TransferScanActivity';
+const CHECKOUT_ACTIVITY = '.CheckOutActivity';
 
 class ReceiptScreenError extends Error {}
 
@@ -24,10 +29,15 @@ function program() {
   const executable = process.platform === 'win32' ? 'adb.exe' : 'adb';
   const candidates = [
     process.env.BANK_MONITOR_ADB,
-    ...[process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT, path.join(os.homedir(), 'Library/Android/sdk'),
+    ...[
+      process.env.ANDROID_HOME,
+      process.env.ANDROID_SDK_ROOT,
+      path.join(os.homedir(), 'Library/Android/sdk'),
       path.join(os.homedir(), '.local/share/myanflix-android'),
-      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Android/Sdk')]
-      .filter(Boolean).map(dir => path.join(dir, 'platform-tools', executable)),
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Android/Sdk'),
+    ]
+      .filter(Boolean)
+      .map(dir => path.join(dir, 'platform-tools', executable)),
     '/opt/homebrew/bin/adb',
   ];
   return candidates.find(file => file && fs.existsSync(file)) ?? executable;
@@ -35,7 +45,10 @@ function program() {
 
 async function adb(args, options) {
   const { stdout } = await exec(program(), args, {
-    timeout: 14_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true, ...options,
+    timeout: 14_000,
+    maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+    ...options,
   });
   return stdout;
 }
@@ -47,11 +60,21 @@ function parseUsbPhones(output) {
     if (!/^[a-z0-9_.-]{1,64}$/i.test(serial) || !details.some(field => field.startsWith('usb:'))) continue;
     const transportId = details.find(field => /^transport_id:\d+$/.test(field))?.split(':')[1];
     if (!transportId) continue;
-    const model = details.find(field => field.startsWith('model:'))?.slice(6).replaceAll('_', ' ');
+    const model = details
+      .find(field => field.startsWith('model:'))
+      ?.slice(6)
+      .replaceAll('_', ' ');
     devices.set(serial, {
-      serial, transportId, model, state,
-      label: state === 'device' ? 'USB connected'
-        : state === 'unauthorized' ? 'Allow USB debugging on the phone' : 'Phone is offline',
+      serial,
+      transportId,
+      model,
+      state,
+      label:
+        state === 'device'
+          ? 'USB connected'
+          : state === 'unauthorized'
+            ? 'Allow USB debugging on the phone'
+            : 'Phone is offline',
     });
   }
   return [...devices.values()];
@@ -62,25 +85,30 @@ async function usbStatus() {
     const phones = parseUsbPhones(await adb(['devices', '-l'], { timeout: 5_000 }));
     return { phones, available: true, label: 'Connect a Samsung phone by USB' };
   } catch (error) {
-    return { phones: [], available: false, label: error.code === 'ENOENT' ? 'Android Platform Tools required' : 'Cannot check USB phones · retrying' };
+    return {
+      phones: [],
+      available: false,
+      label: error.code === 'ENOENT' ? 'Android Platform Tools required' : 'Cannot check USB phones · retrying',
+    };
   }
 }
 
 const onPhone = (serial, ...args) => adb(['-s', serial, ...args]);
 
 async function notifications(serial) {
-  const output = await adb(
-    ['-s', serial, 'shell', 'dumpsys', 'notification', '--noredact', '--package', KPAY],
-    { timeout: 5_000 },
-  );
+  const output = await adb(['-s', serial, 'shell', 'dumpsys', 'notification', '--noredact', '--package', KPAY], {
+    timeout: 5_000,
+  });
   return parseNotifications(output);
 }
 
 function screenUnlocked(power, trust, window) {
   const current = trust.split(/\r?\n/).find(line => /\(current\)/i.test(line));
-  return screenAwake(power) &&
+  return (
+    screenAwake(power) &&
     /\bdeviceLocked\s*[:=]\s*(?:0|false)\b/i.test(current ?? '') &&
-    !/\b(?:mShowingLockscreen|mKeyguardShowing|isStatusBarKeyguard)\s*[:=]\s*true\b/i.test(window);
+    !/\b(?:mShowingLockscreen|mKeyguardShowing|isStatusBarKeyguard)\s*[:=]\s*true\b/i.test(window)
+  );
 }
 
 function screenAwake(power) {
@@ -130,7 +158,9 @@ function screenNodes(xml) {
       stack.push(node);
     }
   });
-  parser.on('closetag', tag => { if (tag.name === 'node') stack.pop(); });
+  parser.on('closetag', tag => {
+    if (tag.name === 'node') stack.pop();
+  });
   parser.write(xml.trim()).close();
   if (!nodes.length || !nodes.some(node => node.package === KPAY)) {
     throw new Error('KPay screen content is unavailable.');
@@ -148,8 +178,9 @@ function nodeText(node) {
 }
 
 function hasHistoryHeading(nodes, height) {
-  return nodes.some(node => bounds(node)?.[1] < height * 0.24 &&
-    nodeText(node).some(line => HISTORY.test(line.trim())));
+  return nodes.some(
+    node => bounds(node)?.[1] < height * 0.24 && nodeText(node).some(line => HISTORY.test(line.trim())),
+  );
 }
 
 function inspectKPayScreen(xml) {
@@ -157,15 +188,23 @@ function inspectKPayScreen(xml) {
   const rects = nodes.map(bounds).filter(Boolean);
   const width = Math.max(0, ...rects.map(rect => rect[2]));
   const height = Math.max(0, ...rects.map(rect => rect[3]));
-  if (!width || !height || !hasHistoryHeading(nodes, height) ||
-      nodes.some(node => node.password === 'true' ||
-        [node.class, node['resource-id'], ...nodeText(node)].some(value => SENSITIVE.test(value ?? '')))) {
+  if (
+    !width ||
+    !height ||
+    !hasHistoryHeading(nodes, height) ||
+    nodes.some(
+      node =>
+        node.password === 'true' ||
+        [node.class, node['resource-id'], ...nodeText(node)].some(value => SENSITIVE.test(value ?? '')),
+    )
+  ) {
     throw new Error('Waiting for a clear KPay screen');
   }
-  const interactive = allNodes.filter(node =>
-    (node.package && node.package !== KPAY) ||
-    ['clickable', 'long-clickable', 'checkable'].some(field => node[field] === 'true') ||
-    /WebView|Button/i.test(node.class ?? '')
+  const interactive = allNodes.filter(
+    node =>
+      (node.package && node.package !== KPAY) ||
+      ['clickable', 'long-clickable', 'checkable'].some(field => node[field] === 'true') ||
+      /WebView|Button/i.test(node.class ?? ''),
   );
   const controls = interactive.map(node => bounds(node));
   if (controls.some(rect => !rect)) throw new Error('A KPay control could not be located.');
@@ -178,9 +217,17 @@ function blankPoint({ width, height, controls }) {
   for (const y of [header, Math.round(height * 0.12), Math.round(height * 0.52), Math.round(height * 0.86)]) {
     for (const fraction of [0.5, 0.32, 0.68, 0.2, 0.8]) {
       const x = Math.round(width * fraction);
-      if (x >= margin && y >= margin && x < width - margin && y < height - margin &&
-          !controls.some(([left, top, right, bottom]) =>
-            x >= left - margin && x <= right + margin && y >= top - margin && y <= bottom + margin)) return { x, y };
+      if (
+        x >= margin &&
+        y >= margin &&
+        x < width - margin &&
+        y < height - margin &&
+        !controls.some(
+          ([left, top, right, bottom]) =>
+            x >= left - margin && x <= right + margin && y >= top - margin && y <= bottom + margin,
+        )
+      )
+        return { x, y };
     }
   }
 }
@@ -190,7 +237,7 @@ async function hierarchy(serial) {
   try {
     await onPhone(serial, 'shell', 'uiautomator', 'dump', DIRECTORY);
     const xml = await onPhone(serial, 'exec-out', 'cat', DIRECTORY);
-    if (await assertKPayVisible(serial) !== focus) throw new Error('KPay changed screens.');
+    if ((await assertKPayVisible(serial)) !== focus) throw new Error('KPay changed screens.');
     return { xml, focus };
   } finally {
     await onPhone(serial, 'shell', 'rm', '-f', DIRECTORY).catch(() => {});
@@ -205,15 +252,55 @@ async function screenshot(serial) {
   return png;
 }
 
-async function recognizeHistoryLabel(png) {
-  const recognition = exec('/usr/bin/osascript', ['-l', 'JavaScript', path.join(__dirname, 'kpay-history-vision.js')],
-    { timeout: 12_000 });
+async function recognizeHomeLabel(png, mode, regions = []) {
+  const recognition = exec(
+    '/usr/bin/osascript',
+    ['-l', 'JavaScript', path.join(__dirname, 'kpay-history-vision.js'), mode, ...regions],
+    { timeout: 12_000 },
+  );
   recognition.child.stdin.on('error', () => {});
   recognition.child.stdin.end(png);
   const { stdout } = await recognition;
   if (!stdout.trim()) return;
-  const { x, y } = JSON.parse(stdout);
+  const { x, y, amount } = JSON.parse(stdout);
+  if (mode === 'balance' || mode === 'wallet-fields') return amount;
   return { x: Math.round(x * png.readUInt32BE(16)), y: Math.round(y * png.readUInt32BE(20)) };
+}
+
+function walletRegions(hierarchy, width, height) {
+  const parents = [];
+  const values = new Map();
+  for (const line of hierarchy.split('\n')) {
+    const view = /^( +)\S+\{\S+\s+(\S+)\s+\S+\s+(-?\d+),(-?\d+)-(-?\d+),(-?\d+)[\s}]/.exec(line);
+    if (!view) continue;
+    const [, whitespace, flags, left, top, right, bottom] = view;
+    const level = whitespace.length;
+    while (parents.length && parents.at(-1).level >= level) parents.pop();
+    const parent = parents.at(-1);
+    const id = /\bapp:id\/(\w+)/.exec(line)?.[1];
+    const x = Number(left) + (parent?.x ?? 0);
+    const y = Number(top) + (parent?.y ?? 0);
+    const visible = flags.startsWith('V') && parent?.visible !== false;
+    const wallet = id === 'con_balance' || parent?.wallet;
+    parents.push({ level, x, y, visible, wallet });
+    if (!wallet || !visible || (id !== 'ht_count' && id !== 'ht_count_decimal')) continue;
+
+    const w = Number(right) - Number(left);
+    const h = Number(bottom) - Number(top);
+    if (x < 0 || y < 0 || x + w > width || y + h > height || y + h > height * 0.32 || w <= 0 || h <= 0) return [];
+    if (values.has(id)) return [];
+    values.set(id, [x / width, 1 - (y + h) / height, w / width, h / height].join(','));
+  }
+  return values.size === 2 ? [values.get('ht_count'), values.get('ht_count_decimal')] : [];
+}
+
+async function readWalletHome(serial) {
+  const layout = await onPhone(serial, 'shell', 'dumpsys', 'activity', 'top').catch(() => '');
+  const png = await screenshot(serial);
+  const regions = walletRegions(layout, png.readUInt32BE(16), png.readUInt32BE(20));
+  const cropped = regions.length && (await recognizeHomeLabel(png, 'wallet-fields', regions));
+  const balance = kyatMinor(cropped || (await recognizeHomeLabel(png, 'balance')));
+  return { png, balance };
 }
 
 function historyControl(xml) {
@@ -225,8 +312,8 @@ function historyControl(xml) {
     for (let control = node; control?.package === KPAY; control = parents.get(control)) {
       if (control.clickable !== 'true') continue;
       const rect = bounds(control);
-      if (rect && control.enabled === 'true' && control.checkable !== 'true' &&
-          rect[2] > rect[0] && rect[3] > rect[1]) candidates.add(control);
+      if (rect && control.enabled === 'true' && control.checkable !== 'true' && rect[2] > rect[0] && rect[3] > rect[1])
+        candidates.add(control);
       break;
     }
   }
@@ -236,9 +323,11 @@ function historyControl(xml) {
 }
 
 async function findHistoryControl(serial, homeFocus) {
-  if (await assertKPayVisible(serial) !== homeFocus) return;
+  if ((await assertKPayVisible(serial)) !== homeFocus) return;
   if (process.platform === 'darwin') {
-    const imageTarget = await screenshot(serial).then(recognizeHistoryLabel).catch(() => undefined);
+    const imageTarget = await screenshot(serial)
+      .then(png => recognizeHomeLabel(png, 'history'))
+      .catch(() => undefined);
     if (imageTarget) return imageTarget;
   }
   const view = await hierarchy(serial);
@@ -247,11 +336,11 @@ async function findHistoryControl(serial, homeFocus) {
 
 async function openHistoryFromHome(serial, focus, shouldContinue) {
   const first = await findHistoryControl(serial, focus).catch(() => undefined);
-  const current = first && shouldContinue() && await findHistoryControl(serial, focus).catch(() => undefined);
+  const current = first && shouldContinue() && (await findHistoryControl(serial, focus).catch(() => undefined));
   if (!current || Math.abs(first.x - current.x) > 8 || Math.abs(first.y - current.y) > 8) {
     throw new ReceiptScreenError('Waiting for a recognizable KPay History button');
   }
-  if (await unlockedFocus(serial) !== focus || !shouldContinue()) return;
+  if ((await unlockedFocus(serial)) !== focus || !shouldContinue()) return;
   await onPhone(serial, 'shell', 'input', 'tap', String(current.x), String(current.y));
   return waitForKPayScreen(serial, [HISTORY_ACTIVITY], shouldContinue);
 }
@@ -260,9 +349,20 @@ async function openReceiptScreen(serial, shouldCapture) {
   if (!shouldCapture()) return;
   let focus = await unlockedFocus(serial);
   if (!focus.startsWith(KPAY + '/')) {
-    if (await unlockedFocus(serial) !== focus || !shouldCapture()) return;
-    await onPhone(serial, 'shell', 'am', 'start', '-W', '-a', 'android.intent.action.MAIN',
-      '-c', 'android.intent.category.LAUNCHER', '-p', KPAY);
+    if ((await unlockedFocus(serial)) !== focus || !shouldCapture()) return;
+    await onPhone(
+      serial,
+      'shell',
+      'am',
+      'start',
+      '-W',
+      '-a',
+      'android.intent.action.MAIN',
+      '-c',
+      'android.intent.category.LAUNCHER',
+      '-p',
+      KPAY,
+    );
     focus = await waitForKPayScreen(serial, [HOME_ACTIVITY, HISTORY_ACTIVITY, RECEIPT_ACTIVITY], shouldCapture);
     if (!focus) throw new ReceiptScreenError('Waiting for a signed-in KPay screen');
   }
@@ -270,7 +370,10 @@ async function openReceiptScreen(serial, shouldCapture) {
     focus = await openHistoryFromHome(serial, focus, shouldCapture);
     if (!focus) return;
   }
-  if (!focus.startsWith(KPAY + '/') || ![HISTORY_ACTIVITY, RECEIPT_ACTIVITY].some(activity => focus.endsWith(activity))) {
+  if (
+    !focus.startsWith(KPAY + '/') ||
+    ![HISTORY_ACTIVITY, RECEIPT_ACTIVITY].some(activity => focus.endsWith(activity))
+  ) {
     throw new ReceiptScreenError('Receipt capture paused · KPay is on another screen');
   }
   const view = await hierarchy(serial);
@@ -297,21 +400,388 @@ async function keepScreenAwake(serial, transportId, shouldTap) {
   const view = await hierarchy(serial);
   if (view.focus !== focus || !shouldTap()) return 'Waiting for a clear KPay screen';
   const spot = blankPoint(inspectKPayScreen(view.xml));
-  if (!spot || await unlockedFocus(serial) !== focus) return 'Waiting for a clear KPay screen';
+  if (!spot || (await unlockedFocus(serial)) !== focus) return 'Waiting for a clear KPay screen';
   if (!shouldTap()) return;
   await adb(['-t', transportId, 'shell', 'input', 'tap', String(spot.x), String(spot.y)]);
   return 'Screen tapped';
 }
 
-function receiptFields(xml) {
+class PayoutCheckError extends Error {}
+
+function transferNode(nodes, id) {
+  const matches = nodes.filter(node => node['resource-id'] === `${KPAY}:id/${id}` && node.enabled === 'true');
+  if (matches.length === 1) return matches[0];
+}
+
+function digits(value) {
+  return String(value ?? '')
+    .normalize('NFKC')
+    .replace(/[၀-၉]/g, digit => String(digit.charCodeAt(0) - 0x1040));
+}
+
+function phoneNumber(value) {
+  return digits(value)
+    .replace(/[ -]/g, '')
+    .replace(/^\+?959/, '09');
+}
+
+function kyatMinor(value) {
+  const match = /^(\d{1,10})(?:\.(\d{1,2}))?$/.exec(digits(value).trim().replaceAll(',', ''));
+  return match ? Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0')) : null;
+}
+
+function normalizedName(value) {
+  return value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+
+function sameRecipient(display, expectedName, expectedPhone) {
+  const recipient = digits(display).match(/^(.+?)\s*\(([+\d*• -]+)\)\s*$/u);
+  if (!recipient) return false;
+  const displayed = recipient[2].replace(/[ -]/g, '');
+  const masked = /^[*•]+(\d{4,})$/.exec(displayed);
+  return (
+    normalizedName(recipient[1]) === normalizedName(expectedName) &&
+    (masked ? expectedPhone.endsWith(masked[1]) : phoneNumber(displayed) === expectedPhone)
+  );
+}
+
+function checkoutKyat(text) {
+  const value = /^((?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?)\s+(?:Ks|MMK)$/i.exec(digits(text).trim());
+  return value ? kyatMinor(value[1]) : null;
+}
+
+function verifiedCheckoutButton({ nodes, parents }, { amount, recipientName }) {
+  const siblings = node => nodes.filter(sibling => node && parents.get(sibling) === parents.get(node));
+  const labeled = (id, pattern, candidates = nodes) =>
+    transferNode(
+      candidates.filter(node => pattern.test(node.text?.trim() ?? '')),
+      id,
+    );
+  const totalNode = transferNode(nodes, 'tv_amount');
+  const heading = labeled('tv_title', /^transfer to\s+\S/iu, siblings(totalNode));
+  if (
+    !heading ||
+    normalizedName(heading.text.trim().replace(/^transfer to\s+/iu, '')) !== normalizedName(recipientName)
+  ) {
+    throw new PayoutCheckError('The recipient on the KBZPay review does not match the withdrawal request.');
+  }
+
+  const rowAmount = label => checkoutKyat(transferNode(siblings(labeled('nameTextView', label)), 'timeTextView')?.text);
+  const original = rowAmount(/^original amount$/i);
+  const fee = rowAmount(/^service fee$/i);
+  const currency = transferNode(siblings(totalNode), 'tv_amount_unit');
+  const total = checkoutKyat(`${totalNode.text} ${currency?.text ?? ''}`);
+  if (original == null || fee == null || original !== kyatMinor(amount) || total !== original + fee) {
+    throw new PayoutCheckError('The amount or service fee on the KBZPay review could not be verified.');
+  }
+
+  const selected = transferNode(nodes, 'iv_selected');
+  const method = siblings(selected);
+  const availableText = /^\(Available Balance:\s*(.+)\)$/i.exec(
+    transferNode(method, 'tv_subtitle')?.text?.trim() ?? '',
+  );
+  const available = checkoutKyat(availableText?.[1]);
+  if (!labeled('tv_title', /^balance$/i, method) || available == null) {
+    throw new PayoutCheckError('The available balance for the selected KBZPay payment method could not be verified.');
+  }
+  if (available < total)
+    throw new PayoutCheckError('The KBZPay available balance is too low for the transfer amount and fee.');
+
+  const confirm = transferNode(nodes, 'confirm');
+  const rect = confirm && bounds(confirm);
+  if (
+    confirm?.text?.trim() !== 'Confirm Payment' ||
+    !confirm.class?.endsWith('Button') ||
+    confirm.clickable !== 'true' ||
+    !rect ||
+    rect[0] >= rect[2] ||
+    rect[1] >= rect[3]
+  ) {
+    throw new PayoutCheckError('The KBZPay Confirm Payment button could not be verified.');
+  }
+  return confirm;
+}
+
+async function getEstimatedDigitOneCoords(serial) {
+  const rawSize = await onPhone(serial, 'shell', 'wm', 'size');
+  const m = /(\d+)\s*x\s*(\d+)/i.exec(String(rawSize ?? ''));
+  if (!m) return null;
+
+  const width = Number(m[1]);
+  const height = Number(m[2]);
+
+  // Typical top-left key ("1") in a 3-column keypad occupying the lower half of the screen
+  return {
+    x: Math.round(width * (1 / 6)),
+    y: Math.round(height * 0.62),
+    width,
+    height,
+  };
+}
+
+async function stagePayout(serial, transportId, request, active) {
+  const ledger = new Ledger(app.getPath('userData'));
+
+  const { recipientName, phoneNumber: recipientPhone, amount } = request;
+  const notes = (typeof request.notes === 'string' && request.notes.trim()) || 'Payment';
+  if (
+    !/^09\d{7,10}$/.test(recipientPhone) ||
+    !kyatMinor(amount) ||
+    typeof recipientName !== 'string' ||
+    !recipientName.trim() ||
+    !/^[A-Za-z0-9 .,\-_]{0,80}$/.test(notes)
+  ) {
+    throw new PayoutCheckError('The withdrawal details are incomplete or invalid.');
+  }
+  if (process.platform !== 'darwin') throw new PayoutCheckError('Payout preparation requires Bank Monitor on a Mac.');
+  const input = (...args) => adb(['-t', transportId, 'shell', 'input', ...args]);
+  async function checkedInput(expected, ...args) {
+    if (!active() || (await unlockedFocus(serial)) !== expected || !active()) {
+      throw new PayoutCheckError('The phone screen or USB connection changed.');
+    }
+    await input(...args);
+  }
+  async function readStage(expected) {
+    console.log('KBZPay readStage account', request.accountLabel ?? 'Unknown account');
+    const view = await hierarchy(serial);
+    if (view.focus !== expected || !active()) throw new PayoutCheckError('KBZPay changed screens during the check.');
+    const screen = screenNodes(view.xml);
+    if (screen.nodes.some(node => node.password === 'true'))
+      throw new PayoutCheckError('KBZPay is asking for operator authentication.');
+    return { ...screen, accountLabel: request.accountLabel };
+  }
+  async function tapNode(expected, node, verifiedLabel = false) {
+    const rect = bounds(node ?? {});
+    if (!rect || (!verifiedLabel && node.clickable !== 'true'))
+      throw new PayoutCheckError('A required KBZPay control could not be verified.');
+    const [left, top, right, bottom] = rect;
+    await checkedInput(expected, 'tap', String(Math.floor((left + right) / 2)), String(Math.floor((top + bottom) / 2)));
+  }
+
+  let home = await assertKPayVisible(serial);
+  for (
+    let back = 0;
+    back < 3 && [TRANSFER_FORM_ACTIVITY, TRANSFER_ACTIVITY].some(activity => home?.endsWith(activity));
+    back++
+  ) {
+    const { nodes: fields } = await readStage(home);
+    if (home.endsWith(TRANSFER_FORM_ACTIVITY)) {
+      const recipient = transferNode(fields, 'tv_transfer_to');
+      const draftAmount = kyatMinor(transferNode(fields, 'et_amount')?.text);
+      if (
+        !sameRecipient(recipient?.text ?? '', recipientName, recipientPhone) ||
+        (draftAmount && draftAmount !== kyatMinor(amount))
+      ) {
+        throw new PayoutCheckError(
+          'Another transfer is open on the phone. Return to KBZPay Home to prepare this payout.',
+        );
+      }
+    } else {
+      const draftPhone = phoneNumber(transferNode(fields, 'edit_phone_number')?.text);
+      if (/^09\d{7,10}$/.test(draftPhone) && draftPhone !== recipientPhone) {
+        throw new PayoutCheckError(
+          'Another recipient is open on the phone. Return to KBZPay Home to prepare this payout.',
+        );
+      }
+    }
+    await checkedInput(home, 'keyevent', 'KEYCODE_BACK');
+    home = await waitForKPayScreen(serial, [HOME_ACTIVITY, TRANSFER_ACTIVITY, TRANSFER_FORM_ACTIVITY], active);
+  }
+  if (home.endsWith(HISTORY_ACTIVITY)) {
+    await checkedInput(home, 'keyevent', 'KEYCODE_BACK');
+    home = await waitForKPayScreen(serial, [HOME_ACTIVITY], active);
+  }
+  if (!home?.endsWith(HOME_ACTIVITY)) throw new PayoutCheckError('The phone needs to be on KBZPay Home or History.');
+  let previous;
+  let wallet;
+  for (let attempt = 0; attempt < 4 && active(); attempt++) {
+    if ((await unlockedFocus(serial)) !== home) break;
+    const reading = await readWalletHome(serial);
+    if (reading.balance == null) continue;
+    if (previous?.balance === reading.balance) {
+      wallet = reading;
+      break;
+    }
+    previous = reading;
+  }
+  if (!wallet)
+    throw new PayoutCheckError(
+      'Couldn’t verify the wallet balance. Make the e-wallet balance visible on KBZPay Home and retry.',
+    );
+  if (wallet.balance < kyatMinor(amount)) throw new PayoutCheckError('The KBZPay account has insufficient funds.');
+  const first = await recognizeHomeLabel(previous.png, 'transfer');
+  const transfer = first && (await recognizeHomeLabel(wallet.png, 'transfer'));
+  if (!transfer || Math.abs(first.x - transfer.x) > 8 || Math.abs(first.y - transfer.y) > 8) {
+    throw new PayoutCheckError('The KBZPay Transfer button could not be verified.');
+  }
+  await checkedInput(home, 'tap', String(transfer.x), String(transfer.y));
+
+  const numberScreen = await waitForKPayScreen(serial, [TRANSFER_ACTIVITY], active);
+  if (!numberScreen) throw new PayoutCheckError('KBZPay did not open the phone number form.');
+  const { nodes: numberNodes } = await readStage(numberScreen);
+  const numberField = transferNode(numberNodes, 'edit_phone_number');
+  if (!numberField?.class?.endsWith('EditText') || /\d/.test(digits(numberField.text))) {
+    throw new PayoutCheckError('The recipient phone number field was not empty.');
+  }
+  await tapNode(numberScreen, numberField);
+  await checkedInput(numberScreen, 'text', recipientPhone);
+  const { nodes: entered } = await readStage(numberScreen);
+  const next = transferNode(entered, 'btn_submit');
+  if (
+    phoneNumber(transferNode(entered, 'edit_phone_number')?.text) !== recipientPhone ||
+    !/^(?:next|ရှေ့ဆက်ရန်)$/iu.test(next?.text ?? '')
+  ) {
+    throw new PayoutCheckError('KBZPay could not verify the entered recipient phone number.');
+  }
+  await tapNode(numberScreen, next);
+
+  const form = await waitForKPayScreen(serial, [TRANSFER_FORM_ACTIVITY], active);
+  if (!form) throw new PayoutCheckError('KBZPay did not return a registered recipient.');
+  const { nodes: fields } = await readStage(form);
+  const recipient = transferNode(fields, 'tv_transfer_to');
+  if (!sameRecipient(recipient?.text ?? '', recipientName, recipientPhone)) {
+    throw new PayoutCheckError('The KBZPay recipient does not match the withdrawal request.');
+  }
+  const amountField = transferNode(fields, 'et_amount');
+  if (!amountField?.class?.endsWith('EditText') || /\d/.test(digits(amountField.text))) {
+    throw new PayoutCheckError('The KBZPay amount field was not empty.');
+  }
+  await tapNode(form, amountField);
+  await checkedInput(form, 'text', amount.replace(/\.00$/, ''));
+  const noteScreen = await readStage(form);
+  if (notes === 'Payment') {
+    const choices = noteScreen.nodes.filter(
+      node =>
+        node['resource-id'] === `${KPAY}:id/tv_item_reason` &&
+        node.enabled === 'true' &&
+        node.text?.trim() === 'Payment',
+    );
+    if (choices.length !== 1) throw new PayoutCheckError('The KBZPay Payment note option could not be verified.');
+    await tapNode(form, choices[0], true);
+  } else {
+    const noteField = transferNode(noteScreen.nodes, 'et_transfer_reason');
+    if (!noteField?.class?.endsWith('EditText'))
+      throw new PayoutCheckError('The KBZPay note field could not be verified.');
+    await tapNode(form, noteField);
+    await checkedInput(form, 'text', notes.replaceAll(' ', '%s'));
+  }
+  const { nodes: prepared } = await readStage(form);
+  if (
+    !sameRecipient(transferNode(prepared, 'tv_transfer_to')?.text ?? '', recipientName, recipientPhone) ||
+    kyatMinor(transferNode(prepared, 'et_amount')?.text) !== kyatMinor(amount) ||
+    transferNode(prepared, 'et_transfer_reason')?.text !== notes
+  ) {
+    throw new PayoutCheckError('The recipient, amount, or note could not be rechecked on the final form.');
+  }
+  const transferButton = transferNode(prepared, 'btn_transfer');
+  if (transferButton?.text?.trim() !== 'Transfer' || !transferButton.class?.endsWith('Button')) {
+    throw new PayoutCheckError('KBZPay hasn’t enabled Transfer. Review the prepared form on the phone.');
+  }
+  await tapNode(form, transferButton);
+
+  const checkout = await waitForKPayScreen(serial, [CHECKOUT_ACTIVITY], active);
+  if (!checkout) throw new PayoutCheckError('KBZPay did not open the payment review.');
+  const confirm = verifiedCheckoutButton(await readStage(checkout), request);
+  await tapNode(checkout, confirm);
+
+  async function tapCoords(expected, point) {
+    if (!point || typeof point.x !== 'number' || typeof point.y !== 'number') {
+      throw new PayoutCheckError('The digit 1 coordinates could not be verified.');
+    }
+    await checkedInput(expected, 'tap', String(Math.round(point.x)), String(Math.round(point.y)));
+  }
+
+  const accountNotes = ledger.state.settings.accountNotes;
+  const PIN = String(Object.values(accountNotes ?? {})[0] ?? '').trim();
+
+  if (!/^\d+$/.test(PIN)) {
+    throw new PayoutCheckError('The PIN could not be verified.');
+  }
+
+  const DIGIT_POSITIONS = {
+    1: { x: 160, y: 1627 },
+    2: { x: 530, y: 1627 },
+    3: { x: 900, y: 1627 },
+    4: { x: 165, y: 1785 },
+    5: { x: 541, y: 1785 },
+    6: { x: 900, y: 1785 },
+    7: { x: 170, y: 1936 },
+    8: { x: 530, y: 1936 },
+    9: { x: 900, y: 1936 },
+    0: { x: 546, y: 2116 },
+  };
+
+  const pinPrompt = await readPayoutPinPrompt(serial, checkout, active);
+  if (!pinPrompt?.pinPromptVisible) {
+    throw new PayoutCheckError('The PIN prompt could not be verified.');
+  }
+
+  const tappedCoords = [];
+  for (const digit of PIN) {
+    const pos = DIGIT_POSITIONS[digit];
+    if (!pos) {
+      throw new PayoutCheckError(`No coordinates configured for PIN digit ${digit}.`);
+    }
+    await tapCoords(checkout, pos);
+    tappedCoords.push({ digit, ...pos });
+  }
+
+  const afterTap = await readPayoutPinPrompt(serial, checkout, active).catch(() => undefined);
+  console.log('** pin tap check **', {
+    tappedCount: tappedCoords.length,
+    tappedCoords,
+    beforeKeypad: pinPrompt.keypadDetails ?? null,
+    afterKeypad: afterTap?.keypadDetails ?? null,
+  });
+}
+
+function receiptFields(xml, payout) {
   const { nodes, parents } = screenNodes(xml);
   const height = Math.max(0, ...nodes.map(node => bounds(node)?.[3] ?? 0));
-  if (hasHistoryHeading(nodes, height) || nodes.some(node => node.password === 'true' || node.class?.endsWith('EditText'))) return;
+  if (
+    hasHistoryHeading(nodes, height) ||
+    nodes.some(node => node.password === 'true' || node.class?.endsWith('EditText'))
+  )
+    return;
   const lines = [...new Set(nodes.flatMap(nodeText))];
-  const senderLabel = nodes.find(node => node['resource-id'] === `${KPAY}:id/tv_field_name` &&
-    /^(?:transfer from|sender name)$/i.test(node.text?.trim() ?? ''));
-  const sender = senderLabel && nodes.find(node => node['resource-id'] === `${KPAY}:id/tv_field_value` &&
-    parents.get(node) === parents.get(senderLabel))?.text?.trim();
+  if (payout) {
+    const recipientLabel = nodes.find(
+      node =>
+        node['resource-id'] === `${KPAY}:id/tv_field_name` &&
+        /^(?:transfer to|recipient|receiver)$/i.test(node.text?.trim() ?? ''),
+    );
+    const recipient =
+      recipientLabel &&
+      nodes.find(
+        node =>
+          node['resource-id'] === `${KPAY}:id/tv_field_value` && parents.get(node) === parents.get(recipientLabel),
+      );
+    if (!sameRecipient(recipient?.text ?? '', payout.recipientName, payout.phoneNumber)) return;
+    const parsed = parseReceipt(lines.join('\n'), 'sent');
+    const readySecond = Math.floor(payout.readyAt / 1000) * 1000;
+    if (
+      !parsed ||
+      parsed.multipleCodes ||
+      !ready(parsed) ||
+      kyatMinor(parsed.amount) !== kyatMinor(payout.amount) ||
+      Date.parse(parsed.occurredAt) < readySecond ||
+      Date.parse(parsed.occurredAt) > Date.now() + 60_000
+    )
+      return;
+    return parsed;
+  }
+  const senderLabel = nodes.find(
+    node =>
+      node['resource-id'] === `${KPAY}:id/tv_field_name` &&
+      /^(?:transfer from|sender name)$/i.test(node.text?.trim() ?? ''),
+  );
+  const sender =
+    senderLabel &&
+    nodes
+      .find(
+        node => node['resource-id'] === `${KPAY}:id/tv_field_value` && parents.get(node) === parents.get(senderLabel),
+      )
+      ?.text?.trim();
   if (sender) {
     const account = /\s*\((\+?[\d၀-၉*•xX -]{6,30})\)\s*$/.exec(sender);
     const name = account ? sender.slice(0, account.index).trim() : sender;
@@ -329,7 +799,8 @@ async function captureReceiptImage(serial, { xml, focus }, shouldCapture) {
   if (shouldCapture && !shouldCapture()) return;
   const png = await screenshot(serial);
   const current = await hierarchy(serial);
-  if (current.focus !== focus || current.xml !== xml) throw new Error('The receipt screen changed during capture. Try again.');
+  if (current.focus !== focus || current.xml !== xml)
+    throw new Error('The receipt screen changed during capture. Try again.');
   return png;
 }
 
@@ -337,13 +808,15 @@ async function captureReceipt(serial) {
   const view = await hierarchy(serial);
   const fields = receiptFields(view.xml);
   if (!fields) {
-    throw new Error('Open one incoming payment receipt showing its full Txn ID, amount and bank time. You can enter the receipt values if the screen cannot be read.');
+    throw new Error(
+      'Open one incoming payment receipt showing its full Txn ID, amount and bank time. You can enter the receipt values if the screen cannot be read.',
+    );
   }
   const png = await captureReceiptImage(serial, view);
   return { fields, png };
 }
 
-function findReceiptTarget({ nodes, parents, width, height }, pending) {
+function historyPayments({ nodes, parents, width, height }, direction) {
   const rows = new Map();
   let year;
   for (const node of nodes) {
@@ -357,24 +830,41 @@ function findReceiptTarget({ nodes, parents, width, height }, pending) {
       break;
     }
   }
-  const candidates = [...rows].flatMap(([node, fields]) => {
+  const incoming = direction === 'received';
+  return [...rows].flatMap(([node, fields]) => {
     const rect = bounds(node);
     const occurredAt = historyTime(fields.tv_trans_time, fields.year);
-    const amount = fields.tv_money?.match(/^\+\s*([\d၀-၉,.]+)$/)?.[1];
-    if (!rect || !occurredAt || !amount || !/^Transfer From\b/i.test(fields.tv_trans_type ?? '') ||
-        node.enabled === 'false' || node.checkable === 'true') return [];
+    const amount = fields.tv_money?.trim().match(incoming ? /^\+\s*([\d၀-၉,.]+)$/ : /^[-−]\s*([\d၀-၉,.]+)$/)?.[1];
+    const type = incoming ? /^Transfer From\b/i : /^Transfer To\b/i;
+    if (
+      !rect ||
+      !occurredAt ||
+      !amount ||
+      !type.test(fields.tv_trans_type ?? '') ||
+      node.enabled === 'false' ||
+      node.checkable === 'true'
+    )
+      return [];
     const [left, top, right, bottom] = rect;
     if (right - left < width / 2 || top < height * 0.06 || bottom > height || bottom - top < 24) return [];
-    const payment = parseReceipt(`Transfer From\n${amount} Ks\n${occurredAt}`);
+    const payment = { amount: kyatMinor(amount) / 100, occurredAt };
     return payment?.amount && payment.occurredAt
-      ? [{ x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2), payment }] : [];
+      ? [{ x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2), payment }]
+      : [];
   });
+}
+
+function findReceiptTarget(history, pending) {
+  const candidates = historyPayments(history, 'received');
   // A plain "received" alert may only use the bank time after the History
   // entry and its opened detail screen agree. Try alerts with identifiers first.
-  const preferred = pending.toSorted((a, b) => Number(Boolean(b.txCode || b.amount)) - Number(Boolean(a.txCode || a.amount)));
+  const preferred = pending.toSorted(
+    (a, b) => Number(Boolean(b.txCode || b.amount)) - Number(Boolean(a.txCode || a.amount)),
+  );
   for (const row of preferred) {
-    const matches = candidates.filter(({ payment }) => (!row.amount || payment.amount === row.amount) &&
-      receiptTimeMatches(row, payment));
+    const matches = candidates.filter(
+      ({ payment }) => (!row.amount || payment.amount === row.amount) && receiptTimeMatches(row, payment),
+    );
     if (matches.length === 1) return { id: row.id, ...matches[0] };
   }
 }
@@ -385,8 +875,10 @@ function historySwipe(history, pending, scan) {
     const age = now - Date.parse(row.postedAt);
     return age >= 0 && age < 120_000;
   });
-  const refresh = (recent || scan.nextRefresh === undefined) && now >= (scan.nextRefresh ?? 0) && bounds(history.nodes.find(node =>
-    node['resource-id'] === `${KPAY}:id/refreshLayout`) ?? {});
+  const refresh =
+    (recent || scan.nextRefresh === undefined) &&
+    now >= (scan.nextRefresh ?? 0) &&
+    bounds(history.nodes.find(node => node['resource-id'] === `${KPAY}:id/refreshLayout`) ?? {});
   if (refresh && refresh[3] - refresh[1] > 100) {
     scan.nextRefresh = now + 30_000;
     scan.fastRetry = true;
@@ -396,11 +888,13 @@ function historySwipe(history, pending, scan) {
   }
 
   const fields = history.nodes.filter(node => HISTORY_FIELDS.has(node['resource-id']?.split('/').at(-1)));
-  const scrollable = fields.map(node => {
-    for (let parent = history.parents.get(node); parent?.package === KPAY; parent = history.parents.get(parent)) {
-      if (parent.scrollable === 'true') return parent;
-    }
-  }).find(Boolean);
+  const scrollable = fields
+    .map(node => {
+      for (let parent = history.parents.get(node); parent?.package === KPAY; parent = history.parents.get(parent)) {
+        if (parent.scrollable === 'true') return parent;
+      }
+    })
+    .find(Boolean);
   if (!scrollable) return;
   const [left, top, right, bottom] = bounds(scrollable) ?? [];
   if (!(right - left > history.width / 2 && bottom - top > 120 && bottom <= history.height)) return;
@@ -412,6 +906,203 @@ function historySwipe(history, pending, scan) {
   const upper = Math.floor(top + (bottom - top) * 0.2);
   const lower = Math.floor(top + (bottom - top) * 0.8);
   return scan.towardOlder === false ? [x, upper, x, lower] : [x, lower, x, upper];
+}
+
+function payoutHistoryTargets(history, payout, receiptWindow) {
+  const readySecond = Math.floor(payout.readyAt / 1000) * 1000;
+  return historyPayments(history, 'sent').filter(({ payment }) => {
+    const time = Date.parse(payment.occurredAt);
+    return (
+      kyatMinor(payment.amount) === kyatMinor(payout.amount) &&
+      time >= readySecond &&
+      time <= readySecond + receiptWindow
+    );
+  });
+}
+
+function isPayoutPinPrompt(nodes) {
+  const label = transferNode(nodes, 'tv_title_info');
+  // KBZPay's custom keypad displays the PIN in a disabled native field.
+  const field = nodes.some(node => node['resource-id'] === `${KPAY}:id/edit_pin` && node.class?.endsWith('EditText'));
+  const keypad = transferNode(nodes, 'virtualKeyboardView');
+  return Boolean(
+    field && keypad && /\b(?:enter|input|verify)\b.{0,32}\b(?:pin|password|passcode)\b/i.test(label?.text ?? ''),
+  );
+}
+
+function payoutKeypadDetails({ nodes, parents }) {
+  const keypad = transferNode(nodes, 'virtualKeyboardView');
+  const field = nodes.find(node => node['resource-id'] === `${KPAY}:id/edit_pin` && node.class?.endsWith('EditText'));
+  if (!keypad || !field) return;
+
+  const keys = new Map();
+  for (const node of nodes) {
+    const digit = nodeText(node)
+      .map(text => digits(text).trim())
+      .find(label => /^\d$/.test(label));
+    if (digit === undefined) continue;
+    let parent = parents.get(node);
+    while (parent && parent !== keypad) parent = parents.get(parent);
+    if (parent === keypad) keys.set(digit, node);
+  }
+
+  const control = node => ({
+    resourceId: node['resource-id'].split('/').at(-1),
+    class: node.class,
+    enabled: node.enabled === 'true',
+    clickable: node.clickable === 'true',
+  });
+  const digitNodes = [...keys.values()];
+  return {
+    keypad: control(keypad),
+    pinField: control(field),
+    digitLabels: [...keys.keys()].sort(),
+    digitClasses: [...new Set(digitNodes.map(node => node.class))],
+    enabledDigits: digitNodes.filter(node => node.enabled === 'true').length,
+    clickableDigits: digitNodes.filter(node => node.clickable === 'true').length,
+  };
+}
+
+// ***** start ******
+function toCenter(bounds) {
+  if (!bounds) return null;
+  if (typeof bounds === 'object') {
+    const l = bounds.left ?? bounds.x1;
+    const t = bounds.top ?? bounds.y1;
+    const r = bounds.right ?? bounds.x2;
+    const b = bounds.bottom ?? bounds.y2;
+    if ([l, t, r, b].every(v => typeof v === 'number' && !Number.isNaN(v))) {
+      return { x: Math.round((l + r) / 2), y: Math.round((t + b) / 2) };
+    }
+  }
+  const m = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/.exec(String(bounds));
+  if (!m) return null;
+  return {
+    x: Math.round((Number(m[1]) + Number(m[3])) / 2),
+    y: Math.round((Number(m[2]) + Number(m[4])) / 2),
+  };
+}
+
+function findDigitOneFromXmlOrNodes(xml, screen, digit = '1') {
+  const nodes = Array.isArray(screen?.nodes) ? screen.nodes : [];
+  for (const n of nodes) {
+    if (!n || typeof n !== 'object') continue;
+    const matches = Object.values(n).some(v => typeof v === 'string' && v.trim() === digit);
+    if (!matches) continue;
+
+    const rawBounds =
+      n.bounds || (typeof n.left === 'number' ? { left: n.left, top: n.top, right: n.right, bottom: n.bottom } : null);
+    const center = toCenter(rawBounds);
+    if (center) {
+      const formattedBounds =
+        typeof rawBounds === 'string'
+          ? rawBounds
+          : `[${rawBounds.left},${rawBounds.top}][${rawBounds.right},${rawBounds.bottom}]`;
+      return {
+        bounds: formattedBounds,
+        center,
+        source: 'screen.nodes',
+        textViewCandidates: null,
+      };
+    }
+  }
+
+  const textViewCandidates = [];
+  const nodeRegex = /<node\b[^>]*>/gi;
+  let match;
+  while ((match = nodeRegex.exec(xml)) !== null) {
+    const tag = match[0];
+    if (/class=["'][^"']*TextView["']/i.test(tag)) {
+      textViewCandidates.push(tag);
+    }
+
+    const attrMatch = new RegExp(
+      `\\b(?:text|content-desc|resource-id|hint)=["'][^"']*\\b${digit}\\b[^"']*["']`,
+      'i',
+    ).test(tag);
+    if (!attrMatch) continue;
+
+    const boundsAttr = /\bbounds=["'](\[\d+,\d+\]\[\d+,\d+\])["']/i.exec(tag)?.[1];
+    const center = toCenter(boundsAttr);
+    if (center) {
+      return {
+        bounds: boundsAttr,
+        center,
+        source: 'xml',
+        textViewCandidates: null,
+      };
+    }
+  }
+
+  return {
+    bounds: null,
+    center: null,
+    source: null,
+    textViewCandidates,
+  };
+}
+
+async function readPayoutPinPrompt(serial, checkout, active) {
+  if (!active()) return;
+  const output = await onPhone(serial, 'exec-out', 'uiautomator', 'dump', '/dev/tty');
+  if (!active() || (await unlockedFocus(serial, true)) !== checkout) return;
+  const start = output.indexOf('<?xml');
+  const end = output.indexOf('</hierarchy>');
+  if (start < 0 || end < start) return;
+
+  const xml = output.slice(start, end + '</hierarchy>'.length);
+  const screen = screenNodes(xml);
+  if (!isPayoutPinPrompt(screen.nodes) || !active()) return;
+
+  return {
+    pinPromptVisible: true,
+    keypadDetails: payoutKeypadDetails(screen),
+  };
+}
+// ** end ***
+
+async function capturePayoutReceipt(serial, payout, active, scan, receiptWindow) {
+  let focus = await unlockedFocus(serial, true);
+  if (!focus?.startsWith(KPAY + '/') || !active()) return;
+  if (focus.endsWith(CHECKOUT_ACTIVITY)) return readPayoutPinPrompt(serial, focus, active);
+  let target;
+  if ([HOME_ACTIVITY, HISTORY_ACTIVITY].some(activity => focus.endsWith(activity))) {
+    if (!scan || scan.reviewNeeded || scan.pages >= 8) return;
+    if (focus.endsWith(HOME_ACTIVITY)) focus = await openHistoryFromHome(serial, focus, active);
+    if (!focus?.endsWith(HISTORY_ACTIVITY) || !active()) return;
+    const initial = await hierarchy(serial);
+    if (initial.focus !== focus || !active()) return;
+    const history = inspectKPayScreen(initial.xml);
+    const matches = payoutHistoryTargets(history, payout, receiptWindow);
+    if (matches.length > 1) {
+      scan.reviewNeeded = true;
+      return;
+    }
+    target = matches[0];
+    const swipe = !target && historySwipe(history, [], scan);
+    if (!target && !swipe) return;
+    const view = await hierarchy(serial);
+    if (view.focus !== focus || view.xml !== initial.xml || !active()) return;
+    if (swipe) {
+      scan.pages = (scan.pages ?? 0) + 1;
+      await onPhone(serial, 'shell', 'input', 'swipe', ...swipe.map(String), '450');
+      return;
+    }
+    await onPhone(serial, 'shell', 'input', 'tap', String(target.x), String(target.y));
+    focus = await waitForKPayScreen(serial, [RECEIPT_ACTIVITY], active);
+    if (!focus) return;
+  }
+  if (![RECEIPT_ACTIVITY, TRANSFER_FORM_ACTIVITY].some(activity => focus.endsWith(activity))) return;
+  const view = await hierarchy(serial);
+  if (view.focus !== focus || !active()) return;
+  const fields = receiptFields(view.xml, payout);
+  if (!fields || (target && fields.occurredAt !== target.payment.occurredAt)) {
+    if (target) scan.reviewNeeded = true;
+    return;
+  }
+  if (receiptWindow && Date.parse(fields.occurredAt) > Math.floor(payout.readyAt / 1000) * 1000 + receiptWindow) return;
+  const png = await captureReceiptImage(serial, view, active);
+  if (png && active()) return { txCode: fields.txCode, png };
 }
 
 async function capturePendingReceipt(serial, pending, shouldCapture, canReturn = shouldCapture, scan = {}) {
@@ -431,14 +1122,16 @@ async function capturePendingReceipt(serial, pending, shouldCapture, canReturn =
       return;
     }
     await onPhone(serial, 'shell', 'input', 'tap', String(target.x), String(target.y));
-    if (!await waitForKPayScreen(serial, [RECEIPT_ACTIVITY], shouldCapture)) return;
+    if (!(await waitForKPayScreen(serial, [RECEIPT_ACTIVITY], shouldCapture))) return;
     view = await hierarchy(serial);
   }
   if (!view.focus.endsWith(RECEIPT_ACTIVITY)) return;
   const fields = receiptFields(view.xml);
   try {
     if (!fields) return;
-    const historyVerified = Boolean(target && target.payment.amount === fields.amount && target.payment.occurredAt === fields.occurredAt);
+    const historyVerified = Boolean(
+      target && target.payment.amount === fields.amount && target.payment.occurredAt === fields.occurredAt,
+    );
     const matches = pending.filter(row => receiptMatches(row, fields));
     if (!matches.length && historyVerified) {
       const alert = pending.find(row => row.id === target.id && receiptMatches(row, fields, true));
@@ -459,6 +1152,24 @@ async function capturePendingReceipt(serial, pending, shouldCapture, canReturn =
 }
 
 module.exports = {
-  usbStatus, notifications, keepScreenAwake, captureReceipt, capturePendingReceipt,
-  inspectKPayScreen, blankPoint, screenUnlocked, parseUsbPhones, ReceiptScreenError,
+  usbStatus,
+  notifications,
+  keepScreenAwake,
+  captureReceipt,
+  capturePendingReceipt,
+  inspectKPayScreen,
+  blankPoint,
+  screenUnlocked,
+  parseUsbPhones,
+  ReceiptScreenError,
+  PayoutCheckError,
+  stagePayout,
+  sameRecipient,
+  kyatMinor,
+  capturePayoutReceipt,
+  walletRegions,
+  verifiedCheckoutButton,
+  isPayoutPinPrompt,
+  payoutKeypadDetails,
+  payoutHistoryTargets,
 };

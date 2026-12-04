@@ -53,9 +53,9 @@ function accountOf(value) {
   if (/^\+?\d{6,25}$/.test(account)) return account;
 }
 
-function parseReceipt(raw) {
+function parseReceipt(raw, direction = 'received') {
   const text = String(raw).normalize('NFKC').replace(/[၀-၉]/g, digit => String(digit.charCodeAt(0) - 0x1040));
-  if (SECRET.test(text) || OUTGOING.test(text)) return null;
+  if (SECRET.test(text) || OUTGOING.test(text) !== (direction === 'sent')) return null;
   const incoming = INCOMING.test(text);
   const codes = [...text.matchAll(CODE)].map(match => codeOf(match[1])).filter(Boolean);
   const txCode = unique(codes);
