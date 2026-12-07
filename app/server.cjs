@@ -121,11 +121,16 @@ class Server {
     }
   }
 
-  async savePayoutReceipt(id, txCode, file) {
+  async savePayoutReceipt(id, txCode, file, occurredAt) {
     const payload = new FormData();
     payload.set('txCode', txCode);
+    if (occurredAt) payload.set('occurredAt', occurredAt);
     payload.set('file', new Blob([fs.readFileSync(file)], { type: 'image/png' }), 'receipt.png');
     return this.request(`/payout-preparations/${id}/receipt`, { method: 'POST', body: payload });
+  }
+
+  async flagPayoutReceiptForReview(id) {
+    return this.request(`/payout-preparations/${id}/receipt-review`, { method: 'POST' }, 8_000);
   }
 
   async upload(row, file) {

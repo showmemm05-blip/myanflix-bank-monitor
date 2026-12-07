@@ -430,7 +430,8 @@ async function readNotifications({ serial, transportId }) {
       baseUrl === ledger.state.settings.baseUrl &&
       (!account || account.paymentAccountId === current?.paymentAccountId)
     ) {
-      ledger.ingestAlerts(current ?? { phoneSerial: serial }, events);
+      const added = ledger.ingestAlerts(current ?? { phoneSerial: serial }, events);
+      if (added) scheduleReceiptCapture(device, true);
     }
     device.label = hidden ? 'Some KPay alerts are hidden' : 'Reading KPay alerts over USB';
     device.listening = !hidden;
@@ -461,14 +462,23 @@ function awaitsScreenshot(row, account) {
   );
 }
 
-function scheduleReceiptCapture({ serial, transportId }) {
+function payoutOwnsScreen(serial) {
+  if (payoutChecks.get(serial)?.staging) return true;
+  const payout = ledger.payoutFor(serial);
+  return Boolean(payout && !payout.screenReleased && (
+    payout.reportPending || payout.evidence || payout.readyAt + PAYOUT_RECEIPT_WINDOW > Date.now()
+  ));
+}
+
+function scheduleReceiptCapture({ serial, transportId }, expedite = false) {
   const previous = receiptChecks.get(serial);
   const check = previous?.transportId === transportId ? previous : undefined;
   const account = ledger.pairingFor(serial);
   if (
     check?.running ||
-    check?.retryAt > Date.now() ||
+    (!expedite && check?.retryAt > Date.now()) ||
     !account ||
+    payoutOwnsScreen(serial) ||
     !ledger.state.rows.some(row => awaitsScreenshot(row, account))
   )
     return;
@@ -482,7 +492,7 @@ function scheduleReceiptCapture({ serial, transportId }) {
       current.paymentAccountId === account.paymentAccountId
     );
   };
-  const shouldCapture = () => monitoring && samePhone();
+  const shouldCapture = () => monitoring && samePhone() && !payoutOwnsScreen(serial);
   void withPhone(serial, async () => {
     let saved = false;
     let cursor = check?.cursor ?? 0;
@@ -529,7 +539,11 @@ function scheduleReceiptCapture({ serial, transportId }) {
           label: saved ? 'Receipt captured' : label,
         });
       }
-      if (saved) void sync();
+      if (saved) {
+        void sync();
+        const device = samePhone() && connectedDevice(serial, transportId);
+        if (monitoring && device) scheduleReceiptCapture(device);
+      }
     }
   });
 }
@@ -540,7 +554,8 @@ function scheduleTap({ serial, transportId }) {
   if (previous?.running || previous?.nextAt > Date.now()) return;
   const tap = { transportId, running: true, label: previous?.label ?? 'Checking screen' };
   keepAwake.set(serial, tap);
-  const readyToTap = () => monitoring && keepAwake.get(serial) === tap && Boolean(connectedDevice(serial, transportId));
+  const readyToTap = () => monitoring && !payoutOwnsScreen(serial) &&
+    keepAwake.get(serial) === tap && Boolean(connectedDevice(serial, transportId));
   void withPhone(serial, async () => {
     try {
       if (!readyToTap()) return;
@@ -567,7 +582,7 @@ function schedulePayout({ serial, transportId }) {
   }
   const previous = payoutChecks.get(serial);
   if (previous?.running || previous?.nextAt > Date.now()) return;
-  const check = { label: previous?.label, running: true, attemptId: previous?.attemptId, scan: previous?.scan };
+  const check = { label: previous?.label, running: true };
   payoutChecks.set(serial, check);
   const active = () =>
     monitoring &&
@@ -579,10 +594,14 @@ function schedulePayout({ serial, transportId }) {
       if (!active()) return;
       const api = server();
       if (!pending?.reportPending && !pending?.evidence) {
-        const job = await api.claimPayout(account.paymentAccountId);
+        const job = await api.claimPayout(account.paymentAccountId).catch(error => {
+          if (!pending) throw error;
+        });
         if (!active()) return;
         if (job) {
           check.label = 'Checking a KBZPay payout';
+          check.staging = true;
+          const startedAt = Date.now();
           let reason;
           let stage;
           try {
@@ -597,6 +616,8 @@ function schedulePayout({ serial, transportId }) {
           } catch (error) {
             reason =
               error instanceof phone.PayoutCheckError ? error.message : 'The KBZPay screen could not be verified.';
+          } finally {
+            check.staging = false;
           }
           // If USB drops after the confirmation tap, keep waiting for the receipt.
           if (reason && !active()) reason = 'The phone disconnected or monitoring paused during the payout check.';
@@ -604,6 +625,7 @@ function schedulePayout({ serial, transportId }) {
             ...job,
             paymentAccountId: account.paymentAccountId,
             baseUrl: account.baseUrl,
+            startedAt,
             readyAt: stage?.readyAt ?? Date.now(),
             reportPending: true,
             reason,
@@ -617,6 +639,36 @@ function schedulePayout({ serial, transportId }) {
           ledger.setPayout(serial, pending);
         }
       }
+      let pinPromptVisible = false;
+      if (!pending.reason && !pending.evidence && active()) {
+        const result = await withPhone(serial, () =>
+          phone.capturePayoutReceipt(serial, pending, active, PAYOUT_RECEIPT_WINDOW),
+        ).catch(() => undefined);
+        pinPromptVisible = result?.pinPromptVisible === true;
+        if ((result?.needsReview || (result?.png && result.png.length > MAX_SCREENSHOT)) && !pending.receiptNeedsReview) {
+          pending = { ...pending, receiptNeedsReview: true, receiptReviewPending: true };
+          ledger.setPayout(serial, pending);
+        }
+        if (result?.png && result.png.length <= MAX_SCREENSHOT) {
+          requireVisibleImage(result.png);
+          const evidence = digest('payout', pending.id, result.txCode);
+          ledger.saveEvidence(evidence, result.png);
+          pending = { ...pending, evidence, txCode: result.txCode, occurredAt: result.occurredAt };
+          ledger.setPayout(serial, pending);
+        }
+      }
+      if (pending.evidence && !pending.screenReleased && active()) {
+        const idleScreen = await withPhone(serial, () =>
+          phone.dismissPayoutReceipt(serial, transportId, pending, active),
+        ).catch(() => undefined);
+        if (idleScreen && active()) {
+          // Evidence and the upload job are already on disk. The phone can
+          // handle deposits even while the payout upload is waiting or retrying.
+          pending = { ...pending, screenReleased: true };
+          ledger.setPayout(serial, pending);
+          scheduleReceiptCapture(connectedDevice(serial, transportId), true);
+        }
+      }
       if (pending.reportPending) {
         await api.reportPayout(pending.id, pending.reason);
         if (pending.reason) {
@@ -627,38 +679,31 @@ function schedulePayout({ serial, transportId }) {
         pending = { ...pending, reportPending: false };
         ledger.setPayout(serial, pending);
       }
-      if (check.attemptId !== pending.id) {
-        check.attemptId = pending.id;
-        check.scan = {};
-      }
-      if (!pending.evidence && active()) {
-        const result = await withPhone(serial, () =>
-          phone.capturePayoutReceipt(serial, pending, active, check.scan, PAYOUT_RECEIPT_WINDOW),
+      if (pending.evidence) {
+        await api.savePayoutReceipt(
+          pending.id,
+          pending.txCode,
+          ledger.evidenceFile(pending.evidence),
+          pending.occurredAt,
+        );
+        check.label = 'Payout receipt saved';
+        const resumed = !pending.screenReleased && active() && await withPhone(serial, () =>
+          phone.dismissPayoutReceipt(serial, transportId, pending, active),
         ).catch(() => undefined);
-        if (result?.pinPromptVisible) {
-          if (check.label !== WAITING_FOR_PIN) phone.logPayoutPinPrompt(result);
-          check.label = WAITING_FOR_PIN;
-          return;
+        ledger.setPayout(serial, undefined);
+        if (resumed && active()) {
+          scheduleReceiptCapture(connectedDevice(serial, transportId), true);
         }
-        if (result?.png && result.png.length <= MAX_SCREENSHOT) {
-          requireVisibleImage(result.png);
-          const evidence = digest('payout', pending.id, result.txCode);
-          ledger.saveEvidence(evidence, result.png);
-          pending = { ...pending, evidence, txCode: result.txCode };
+      } else {
+        if (pending.receiptReviewPending) {
+          await api.flagPayoutReceiptForReview(pending.id);
+          pending = { ...pending, receiptReviewPending: false };
           ledger.setPayout(serial, pending);
         }
-      }
-      if (pending.evidence) {
-        await api.savePayoutReceipt(pending.id, pending.txCode, ledger.evidenceFile(pending.evidence));
-        check.label = 'Payout receipt saved';
-        ledger.setPayout(serial, undefined);
-      } else if (check.scan.reviewNeeded || check.scan.pages >= 8) {
-        check.label = 'Payout receipt needs review · open the matching outgoing receipt on the phone';
-      } else {
-        check.label =
-          pending.readyAt + PAYOUT_RECEIPT_WINDOW > Date.now()
-            ? 'Payout prepared · waiting for the KBZPay receipt'
-            : 'Checking KBZPay History for the payout receipt';
+        if (pinPromptVisible) check.label = WAITING_FOR_PIN;
+        else if (pending.receiptNeedsReview || pending.readyAt + PAYOUT_RECEIPT_WINDOW <= Date.now()) {
+          check.label = 'KBZPay payout receipt needs review';
+        } else check.label = 'Payout prepared · waiting for the KBZPay receipt';
       }
     } catch (error) {
       if (error.status === 404 && !pending) return;
@@ -696,8 +741,7 @@ async function checkPhones() {
       void readNotifications(device);
     }
     schedulePayout(device);
-    const payout = ledger.payoutFor(serial);
-    if (!payout || (!payout.reportPending && payout.readyAt + PAYOUT_RECEIPT_WINDOW <= Date.now())) {
+    if (!payoutOwnsScreen(serial)) {
       scheduleTap(device);
       scheduleReceiptCapture(device);
     }

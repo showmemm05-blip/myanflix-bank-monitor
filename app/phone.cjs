@@ -22,6 +22,7 @@ const RECEIPT_ACTIVITY = '.HistoryDetailActivity';
 const TRANSFER_ACTIVITY = '.TransferActivity';
 const TRANSFER_FORM_ACTIVITY = '.TransferScanActivity';
 const CHECKOUT_ACTIVITY = '.CheckOutActivity';
+const PAYOUT_RESULT_ACTIVITY = '.PaymentResultSaveReceiptActivity';
 
 class ReceiptScreenError extends Error {}
 
@@ -745,22 +746,29 @@ function receiptFields(xml, payout) {
     return;
   const lines = [...new Set(nodes.flatMap(nodeText))];
   if (payout) {
+    const valueIdByLabelId = new Map([
+      [`${KPAY}:id/tv_field_name`, `${KPAY}:id/tv_field_value`],
+      [`${KPAY}:id/tv_info_text`, `${KPAY}:id/tv_info_values`],
+    ]);
     const recipientLabel = nodes.find(
       node =>
-        node['resource-id'] === `${KPAY}:id/tv_field_name` &&
+        valueIdByLabelId.has(node['resource-id']) &&
+        parents.get(node) &&
         /^(?:transfer to|recipient|receiver)$/i.test(node.text?.trim() ?? ''),
     );
     const recipient =
       recipientLabel &&
       nodes.find(
         node =>
-          node['resource-id'] === `${KPAY}:id/tv_field_value` && parents.get(node) === parents.get(recipientLabel),
+          node['resource-id'] === valueIdByLabelId.get(recipientLabel['resource-id']) &&
+          parents.get(node) === parents.get(recipientLabel),
       );
     if (!sameRecipient(recipient?.text ?? '', payout.recipientName, payout.phoneNumber)) return;
-    const parsed = parseReceipt(lines.join('\n'), 'sent');
-    const readySecond = Math.floor(payout.readyAt / 1000) * 1000;
+    const parsed = parseReceipt(['Transfer To', ...lines].join('\n'), 'sent');
+    const readySecond = Math.floor((payout.startedAt ?? payout.readyAt) / 1000) * 1000;
     if (
       !parsed ||
+      parsed.incoming ||
       parsed.multipleCodes ||
       !ready(parsed) ||
       kyatMinor(parsed.amount) !== kyatMinor(payout.amount) ||
@@ -1061,48 +1069,65 @@ async function readPayoutPinPrompt(serial, checkout, active) {
 }
 // ** end ***
 
-async function capturePayoutReceipt(serial, payout, active, scan, receiptWindow) {
-  let focus = await unlockedFocus(serial, true);
+async function payoutResultXml(serial, focus, active) {
+  const output = await onPhone(serial, 'exec-out', 'uiautomator', 'dump', '/dev/tty');
+  const start = output.indexOf('<?xml');
+  const end = output.indexOf('</hierarchy>');
+  if (start < 0 || end < start || !active() || (await unlockedFocus(serial, true)) !== focus) return;
+  return output.slice(start, end + '</hierarchy>'.length);
+}
+
+async function capturePayoutReceipt(serial, payout, active, receiptWindow) {
+  const focus = await unlockedFocus(serial, true);
   if (!focus?.startsWith(KPAY + '/') || !active()) return;
-  if (focus.endsWith(CHECKOUT_ACTIVITY)) return readPayoutPinPrompt(serial, focus, active);
-  let target;
-  if ([HOME_ACTIVITY, HISTORY_ACTIVITY].some(activity => focus.endsWith(activity))) {
-    if (!scan || scan.reviewNeeded || scan.pages >= 8) return;
-    if (focus.endsWith(HOME_ACTIVITY)) focus = await openHistoryFromHome(serial, focus, active);
-    if (!focus?.endsWith(HISTORY_ACTIVITY) || !active()) return;
-    const initial = await hierarchy(serial);
-    if (initial.focus !== focus || !active()) return;
-    const history = inspectKPayScreen(initial.xml);
-    const matches = payoutHistoryTargets(history, payout, receiptWindow);
-    if (matches.length > 1) {
-      scan.reviewNeeded = true;
-      return;
-    }
-    target = matches[0];
-    const swipe = !target && historySwipe(history, [], scan);
-    if (!target && !swipe) return;
-    const view = await hierarchy(serial);
-    if (view.focus !== focus || view.xml !== initial.xml || !active()) return;
-    if (swipe) {
-      scan.pages = (scan.pages ?? 0) + 1;
-      await onPhone(serial, 'shell', 'input', 'swipe', ...swipe.map(String), '450');
-      return;
-    }
-    await onPhone(serial, 'shell', 'input', 'tap', String(target.x), String(target.y));
-    focus = await waitForKPayScreen(serial, [RECEIPT_ACTIVITY], active);
-    if (!focus) return;
+  if ([HOME_ACTIVITY, HISTORY_ACTIVITY].some(activity => focus.endsWith(activity))) return;
+  const xml = await payoutResultXml(serial, focus, active);
+  if (!xml || !active()) return;
+  const screen = screenNodes(xml);
+  if (isPayoutPinPrompt(screen.nodes)) return { pinPromptVisible: true };
+  if (screen.nodes.some(node => node.password === 'true' || node.class?.endsWith('EditText'))) return;
+
+  const labels = screen.nodes.flatMap(nodeText).map(text => text.trim());
+  if (labels.some(text => /^(?:payment|transfer|transaction) (?:failed|unsuccessful|cancelled|canceled)[.!]?$/i.test(text))) {
+    return { needsReview: true };
   }
-  if (![RECEIPT_ACTIVITY, TRANSFER_FORM_ACTIVITY].some(activity => focus.endsWith(activity))) return;
-  const view = await hierarchy(serial);
-  if (view.focus !== focus || !active()) return;
-  const fields = receiptFields(view.xml, payout);
-  if (!fields || (target && fields.occurredAt !== target.payment.occurredAt)) {
-    if (target) scan.reviewNeeded = true;
-    return;
+  const success = labels.some(text => /^(?:payment|transfer|transaction) (?:success(?:ful(?:ly)?)?|completed)[.!]?$/i.test(text));
+  if (!success && !focus.endsWith(RECEIPT_ACTIVITY) && !focus.endsWith(TRANSFER_FORM_ACTIVITY)) return;
+  const fields = receiptFields(xml, payout);
+  const cutoff = Math.floor(payout.readyAt / 1000) * 1000 + receiptWindow;
+  if (!fields || (receiptWindow && Date.parse(fields.occurredAt) > cutoff)) {
+    return success || focus.endsWith(RECEIPT_ACTIVITY) ? { needsReview: true } : undefined;
   }
-  if (receiptWindow && Date.parse(fields.occurredAt) > Math.floor(payout.readyAt / 1000) * 1000 + receiptWindow) return;
-  const png = await captureReceiptImage(serial, view, active);
-  if (png && active()) return { txCode: fields.txCode, png };
+  if (!active()) return;
+  const png = await screenshot(serial);
+  if (active() && await payoutResultXml(serial, focus, active) === xml && active()) {
+    return { txCode: fields.txCode, occurredAt: fields.occurredAt, png };
+  }
+}
+
+async function dismissPayoutReceipt(serial, transportId, payout, active) {
+  if (!active() || !payout.txCode) return;
+  const focus = await unlockedFocus(serial, true);
+  if (!focus?.startsWith(KPAY + '/') || !active()) return;
+  if ([HOME_ACTIVITY, HISTORY_ACTIVITY].some(activity => focus.endsWith(activity))) return focus;
+  if (!focus.endsWith(PAYOUT_RESULT_ACTIVITY)) return;
+  const xml = await payoutResultXml(serial, focus, active);
+  if (!xml || receiptFields(xml, payout)?.txCode?.toUpperCase() !== payout.txCode.toUpperCase()) return;
+
+  const { nodes } = screenNodes(xml);
+  const result = transferNode(nodes, 'tv_trans_status_desc');
+  const ok = transferNode(nodes, 'btn_confirm');
+  if (result?.text?.trim() !== 'Payment Successful' || ok?.text?.trim().toUpperCase() !== 'OK' ||
+    !ok.class?.endsWith('Button') || ok.clickable !== 'true') return;
+  const rect = bounds(ok);
+  if (!rect) return;
+  const [left, top, right, bottom] = rect;
+  if (right <= left || bottom <= top || !active() || (await payoutResultXml(serial, focus, active)) !== xml || !active()) return;
+
+  const x = String(Math.floor((left + right) / 2));
+  const y = String(Math.floor((top + bottom) / 2));
+  await adb(['-t', transportId, 'shell', 'input', 'tap', x, y]);
+  return waitForKPayScreen(serial, [HOME_ACTIVITY], active);
 }
 
 async function capturePendingReceipt(serial, pending, shouldCapture, canReturn = shouldCapture, scan = {}) {
@@ -1145,7 +1170,9 @@ async function capturePendingReceipt(serial, pending, shouldCapture, canReturn =
       // Return only from the same readable receipt; the operator may have navigated elsewhere.
       const current = await hierarchy(serial).catch(() => undefined);
       if (current?.focus === view.focus && current.xml === view.xml && canReturn()) {
-        await onPhone(serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK').catch(() => {});
+        await onPhone(serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK')
+          .then(() => waitForKPayScreen(serial, [HISTORY_ACTIVITY, HOME_ACTIVITY], shouldCapture))
+          .catch(() => {});
       }
     }
   }
@@ -1166,7 +1193,9 @@ module.exports = {
   stagePayout,
   sameRecipient,
   kyatMinor,
+  receiptFields,
   capturePayoutReceipt,
+  dismissPayoutReceipt,
   walletRegions,
   verifiedCheckoutButton,
   isPayoutPinPrompt,

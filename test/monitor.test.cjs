@@ -8,7 +8,7 @@ const { digest, historyTime, manualFields, parseReceipt, receiptMatches } = requ
 const { baseUrlOf, ServerError } = require('../app/server.cjs');
 const { flush, refreshStatuses } = require('../app/sync.cjs');
 const { inspectKPayScreen, blankPoint, sameRecipient, kyatMinor, walletRegions, payoutHistoryTargets,
-  verifiedCheckoutButton, isPayoutPinPrompt, payoutKeypadDetails } = require('../app/phone.cjs');
+  verifiedCheckoutButton, isPayoutPinPrompt, payoutKeypadDetails, receiptFields } = require('../app/phone.cjs');
 const { historyXML } = require('./android-receipt-fixture.cjs');
 
 const account = {
@@ -217,6 +217,21 @@ test('outgoing receipt parsing is distinct from the incoming receipt queue', () 
   assert.equal(parseReceipt(sent, 'sent').txCode, 'KBZ123456');
   assert.equal(parseReceipt(sent.replace('Transfer To', 'Transfer From'), 'sent'), null);
   assert.equal(parseReceipt(sent + '\nEnter PIN', 'sent'), null);
+});
+
+test('payout verification accepts the live KBZPay result screen’s info rows', () => {
+  const pkg = 'com.kbzbank.kpaycustomer';
+  const row = (label, value) => `<node package="${pkg}">
+    <node package="${pkg}" resource-id="${pkg}:id/tv_info_text" text="${label}" />
+    <node package="${pkg}" resource-id="${pkg}:id/tv_info_values" text="${value}" />
+  </node>`;
+  const xml = `<hierarchy>${row('Transaction Time', '01/01/2020 12:00:01')}${row('Transaction No', 'KBZ123456')}
+    ${row('Transfer To', 'Sample Recipient (******1234)')}${row('Amount', '-1,500.00 Ks')}</hierarchy>`;
+  const payout = { recipientName: 'Sample Recipient', phoneNumber: '09123451234', amount: '1500.00',
+    readyAt: Date.parse('2020-01-01T12:00:00+06:30') };
+  assert.equal(receiptFields(xml, payout)?.txCode, 'KBZ123456');
+  assert.equal(receiptFields(xml.replace('******1234', '******9876'), payout), undefined);
+  assert.equal(receiptFields(xml.replace('1,500.00', '1,500.01'), payout), undefined);
 });
 
 test('payout PIN detection requires the checkout prompt, PIN field, and keypad', () => {
