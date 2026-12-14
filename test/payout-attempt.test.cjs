@@ -62,6 +62,32 @@ test('the v2 client claims, authorizes and checks the exact attempt with the pai
   ]);
 });
 
+test('payout uploads keep the observed amount and phone through a restart, separate from the monitor', async t => {
+  const { ledger } = fixture(t);
+  const evidence = 'a'.repeat(64);
+  ledger.saveEvidence(evidence, Buffer.from('89504e470d0a1a0a', 'hex'));
+  ledger.setPayout(serial, { ...job, evidence, txCode: 'KBZ123456', receiptAmount: 500.25,
+    receiptDevice: serial, occurredAt: '2026-12-14T01:20:30.000Z' });
+  const saved = new Ledger(ledger.directory).payoutFor(serial);
+  const server = new Server(account.baseUrl, 'monitor', 'mock-token');
+  const uploads = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    uploads.push({ url, ...options });
+    return Response.json({ recorded: true });
+  });
+  const args = [saved.id, saved.txCode, ledger.evidenceFile(saved.evidence), saved.occurredAt];
+  await server.savePayoutReceipt(...args, saved.receiptAmount, saved.receiptDevice);
+  await server.savePayoutReceipt(...args);
+  assert.equal(uploads[0].headers['X-Device-Serial'], 'monitor');
+  assert.equal(uploads[0].body.get('deviceSerial'), serial);
+  assert.equal(uploads[0].body.get('receiptAmount'), '500.25');
+  assert.equal(uploads[0].body.get('txCode'), saved.txCode);
+  assert.equal(uploads[0].body.get('occurredAt'), saved.occurredAt);
+  assert.equal(uploads[0].body.get('file').size, 8);
+  assert.equal(uploads[1].body.has('receiptAmount'), false);
+  assert.equal(uploads[1].body.has('deviceSerial'), false);
+});
+
 test('restart after bank acceptance resumes the attempt without another claim or bank action', async t => {
   const f = fixture(t);
   const send = f.stage.bind(f);

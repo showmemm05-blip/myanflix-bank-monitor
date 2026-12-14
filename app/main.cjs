@@ -660,7 +660,10 @@ function schedulePayout({ serial, transportId }) {
           requireVisibleImage(result.png);
           const evidence = digest('payout', pending.id, result.txCode);
           ledger.saveEvidence(evidence, result.png);
-          pending = { ...pending, evidence, txCode: result.txCode, occurredAt: result.occurredAt };
+          pending = {
+            ...pending, evidence, txCode: result.txCode, occurredAt: result.occurredAt,
+            receiptAmount: result.amount, receiptDevice: serial,
+          };
           ledger.setPayout(serial, pending);
         }
       }
@@ -688,6 +691,8 @@ function schedulePayout({ serial, transportId }) {
           pending.txCode,
           ledger.evidenceFile(pending.evidence),
           pending.occurredAt,
+          pending.receiptAmount,
+          pending.receiptDevice,
         );
         check.label = 'Payout receipt saved';
         const resumed = !pending.screenReleased && active() && await withPhone(serial, () =>

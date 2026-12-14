@@ -123,10 +123,13 @@ class Server {
     }, 6_000);
   }
 
-  async savePayoutReceipt(id, txCode, file, occurredAt) {
+  async savePayoutReceipt(id, txCode, file, occurredAt, receiptAmount, deviceSerial) {
     const payload = new FormData();
     payload.set('txCode', txCode);
     if (occurredAt) payload.set('occurredAt', occurredAt);
+    // Old queued screenshots have no parsed amount. Never substitute the requested amount.
+    if (receiptAmount != null) payload.set('receiptAmount', String(receiptAmount));
+    if (deviceSerial) payload.set('deviceSerial', deviceSerial);
     payload.set('file', new Blob([fs.readFileSync(file)], { type: 'image/png' }), 'receipt.png');
     return this.request(`/payout-preparations/${id}/receipt`, { method: 'POST', body: payload });
   }

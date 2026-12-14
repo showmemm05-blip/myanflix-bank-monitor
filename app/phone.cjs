@@ -1116,7 +1116,7 @@ async function capturePayoutReceipt(serial, payout, active, receiptWindow) {
   if (!active()) return;
   const png = await screenshot(serial);
   if (active() && await payoutResultXml(serial, focus, active) === xml && active()) {
-    return { txCode: fields.txCode, occurredAt: fields.occurredAt, png };
+    return { txCode: fields.txCode, amount: fields.amount, occurredAt: fields.occurredAt, png };
   }
 }
 
