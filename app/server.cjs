@@ -98,9 +98,16 @@ class Server {
 
   async claimPayout(paymentAccountId) {
     const result = await this.request('/payout-preparations/claim', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paymentAccountId }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentAccountId, protocolVersion: 2 }),
     }, 6_000);
     return result.job;
+  }
+
+  async authorizePayout(id, paymentAccountId) {
+    return this.request(`/payout-preparations/${id}/dispatch`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paymentAccountId }),
+    }, 8_000);
   }
 
   async reportPayout(id, reason) {
@@ -109,16 +116,11 @@ class Server {
     }, 8_000);
   }
 
-  async payoutWaitingForReceipt(paymentAccountId) {
-    try {
-      const result = await this.request('/payout-preparations/waiting-for-receipt', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paymentAccountId }),
-      }, 6_000);
-      return result.job;
-    } catch (error) {
-      if (error.status === 404) return null;
-      throw error;
-    }
+  async payoutAttemptStatus(paymentAccountId, attemptId) {
+    return this.request('/payout-preparations/waiting-for-receipt', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentAccountId, attemptId }),
+    }, 6_000);
   }
 
   async savePayoutReceipt(id, txCode, file, occurredAt) {

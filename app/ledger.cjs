@@ -3,7 +3,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { digest, parseReceipt, ready, keyFor } = require('./payments.cjs');
 
-function writeAtomic(file, data) {
+function writeAtomic(file, data, syncDirectory = false) {
   const temporary = `${file}.${randomUUID()}.tmp`;
   const fd = fs.openSync(temporary, 'wx', 0o600);
   try {
@@ -14,6 +14,14 @@ function writeAtomic(file, data) {
       fs.closeSync(fd);
     }
     fs.renameSync(temporary, file);
+    if (syncDirectory && process.platform !== 'win32') {
+      const directory = fs.openSync(path.dirname(file), 'r');
+      try {
+        fs.fsyncSync(directory);
+      } finally {
+        fs.closeSync(directory);
+      }
+    }
   } catch (error) {
     fs.rmSync(temporary, { force: true });
     throw error;
@@ -43,15 +51,15 @@ class Ledger {
     }
   }
 
-  save(state) {
-    writeAtomic(this.file, JSON.stringify(state));
+  save(state, syncDirectory = false) {
+    writeAtomic(this.file, JSON.stringify(state), syncDirectory);
     this.state = state;
   }
 
-  change(work) {
+  change(work, syncDirectory = false) {
     const next = structuredClone(this.state);
     const result = work(next);
-    this.save(next);
+    this.save(next, syncDirectory);
     return result;
   }
 
@@ -103,9 +111,54 @@ class Ledger {
   setPayout(serial, payout) {
     this.change(state => {
       state.payouts ??= {};
-      if (payout) state.payouts[serial] = payout;
-      else delete state.payouts[serial];
-    });
+      if (payout) {
+        state.payouts[serial] = payout;
+      } else {
+        const waiting = state.parkedPayouts?.[serial];
+        if (waiting?.length) state.payouts[serial] = waiting.shift();
+        else delete state.payouts[serial];
+        if (waiting && !waiting.length) delete state.parkedPayouts[serial];
+      }
+    }, true);
+  }
+
+  selectReceiptRecovery(serial, job) {
+    return this.change(state => {
+      state.payouts ??= {};
+      const current = state.payouts[serial];
+      let prior = current;
+      if (current && current.id !== job.id) {
+        if (current.reportPending || (current.evidence && !current.evidenceConflict) ||
+            current.paymentAccountId !== job.paymentAccountId ||
+            current.baseUrl !== job.baseUrl || !job.expectedTxCode) {
+          throw new Error('Resolve the current payout before switching receipts.');
+        }
+        state.parkedPayouts ??= {};
+        const waiting = state.parkedPayouts[serial] ??= [];
+        prior = waiting.find(item => item.id === job.id);
+        state.parkedPayouts[serial] = [...waiting.filter(item => item.id !== job.id), current];
+      }
+      const selected = { ...prior, ...job, expectedTxCode: job.expectedTxCode };
+      if (prior?.evidenceConflict && job.expectedTxCode) {
+        if (prior.txCode.toUpperCase() !== job.expectedTxCode.toUpperCase()) {
+          // Keep the original proof locally for staff investigation. A conflicting
+          // receipt can never settle the newly selected full bank transaction.
+          state.conflictingPayoutReceipts ??= {};
+          state.conflictingPayoutReceipts[prior.evidence] = {
+            id: prior.id, withdrawalId: prior.withdrawalId, baseUrl: prior.baseUrl,
+            paymentAccountId: prior.paymentAccountId, phoneSerial: serial,
+            txCode: prior.txCode, occurredAt: prior.occurredAt,
+          };
+          delete selected.evidence;
+          delete selected.txCode;
+          delete selected.occurredAt;
+          delete selected.screenReleased;
+        }
+        delete selected.evidenceConflict;
+      }
+      state.payouts[serial] = selected;
+      return selected;
+    }, true);
   }
 
   phoneNameFor(serial) {

@@ -10,6 +10,7 @@ const { flush, refreshStatuses } = require('../app/sync.cjs');
 const { inspectKPayScreen, blankPoint, sameRecipient, kyatMinor, walletRegions, payoutHistoryTargets,
   verifiedCheckoutButton, isPayoutPinPrompt, payoutKeypadDetails, receiptFields } = require('../app/phone.cjs');
 const { historyXML } = require('./android-receipt-fixture.cjs');
+const { homeWalletAmount, transferLabel } = require('../app/kpay-history-vision.js');
 
 const account = {
   phoneSerial: 'USB-SAMSUNG', paymentAccountId: '84c79ee2-026b-4218-8595-fc8c4aefcf06',
@@ -230,6 +231,9 @@ test('payout verification accepts the live KBZPay result screen’s info rows', 
   const payout = { recipientName: 'Sample Recipient', phoneNumber: '09123451234', amount: '1500.00',
     readyAt: Date.parse('2020-01-01T12:00:00+06:30') };
   assert.equal(receiptFields(xml, payout)?.txCode, 'KBZ123456');
+  assert.equal(receiptFields(xml, { ...payout, expectedTxCode: 'kbz123456' })?.txCode, 'KBZ123456');
+  assert.equal(receiptFields(xml, { ...payout, expectedTxCode: 'OTHER123456' }), undefined);
+  assert.equal(receiptFields(xml, { ...payout, readyAt: undefined }), undefined);
   assert.equal(receiptFields(xml.replace('******1234', '******9876'), payout), undefined);
   assert.equal(receiptFields(xml.replace('1,500.00', '1,500.01'), payout), undefined);
 });
@@ -260,6 +264,33 @@ test('payout keypad diagnostics include only control metadata and digit labels',
     pinField: { resourceId: 'edit_pin', class: 'android.widget.EditText', enabled: false, clickable: true },
     digitLabels: ['1', '2'], digitClasses: ['android.widget.TextView'], enabledDigits: 2, clickableDigits: 1,
   });
+});
+
+test('Home reads only the amount under E-Wallet Balance and preserves cents', () => {
+  const heading = { label: 'e-wallet balance (ks)', x: 0.462, y: 0.133 };
+  const value = { label: '1,234.56', x: 0.517, y: 0.177 };
+  const total = { label: 'total balance (ks): 9,999.00', x: 0.5, y: 0.206 };
+  assert.equal(kyatMinor(homeWalletAmount([heading, value, total])), 123456);
+  assert.equal(homeWalletAmount([total, value]), undefined);
+  assert.equal(homeWalletAmount([heading, { ...value, y: 0.21 }]), undefined);
+  for (const label of ['****', '1,234', '1,23.00', '1,234.5']) {
+    assert.equal(homeWalletAmount([heading, { ...value, label }, total]), undefined);
+  }
+  assert.equal(homeWalletAmount([heading, value, { ...value, label: '7,234.56' }]), null);
+  assert.equal(homeWalletAmount([{ ...heading, label: 'balance: 0.00 ks' }]), '0.00');
+});
+
+test('Home verifies a unique Transfer beside Scan or a matching pair of cash shortcuts', () => {
+  const transfer = { label: 'transfer', x: 0.624, y: 0.291 };
+  const cashIn = { label: 'cash in', x: 0.124, y: 0.291 };
+  const cashOut = { label: 'cash out', x: 0.376, y: 0.291 };
+  const scan = { label: 'scan', x: 0.876, y: 0.291 };
+  assert.equal(transferLabel([transfer, scan]), transfer);
+  assert.equal(transferLabel([cashIn, cashOut, transfer]), transfer);
+  assert.equal(transferLabel([cashOut, transfer]), undefined);
+  assert.equal(transferLabel([cashIn, { ...cashOut, y: 0.4 }, transfer]), undefined);
+  assert.equal(transferLabel([cashIn, { ...cashOut, x: 0.2 }, transfer]), undefined);
+  assert.equal(transferLabel([transfer, transfer, scan]), undefined);
 });
 
 test('wallet recognition locates the separate amount and decimal inside the visible wallet card', () => {

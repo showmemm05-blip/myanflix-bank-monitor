@@ -148,12 +148,32 @@ if (args[0] === 'devices' && args[1] === '-l') {
     id: '4f5d1828-22ec-496b-ab4b-0c7774864d0a', type: 'KBZPay', accountName: 'New receiving account',
   };
   let availableAccounts = [firstAccount];
+  let queuedPayout;
+  const payoutReports = [];
+  let dispatchRequests = 0;
   const server = http.createServer(async (request, response) => {
     response.setHeader('Content-Type', 'application/json');
     if (request.headers.authorization !== 'Bearer ' + 'test-token'.repeat(4)) {
       response.writeHead(401).end('{}');
     } else if (request.url.endsWith('/accounts')) {
       response.end(JSON.stringify({ success: true, data: availableAccounts }));
+    } else if (request.url.endsWith('/payout-preparations/claim')) {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const { paymentAccountId, protocolVersion } = JSON.parse(Buffer.concat(chunks));
+      const job = protocolVersion === 2 && paymentAccountId === firstAccount.id ? queuedPayout : null;
+      if (job) queuedPayout = undefined;
+      response.end(JSON.stringify({ success: true, data: { job: job ?? null } }));
+    } else if (request.url.endsWith('/payout-preparations/waiting-for-receipt')) {
+      response.end(JSON.stringify({ success: true, data: { job: null } }));
+    } else if (request.url.endsWith('/dispatch')) {
+      dispatchRequests++;
+      response.writeHead(409).end('{}');
+    } else if (request.url.endsWith('/payout-preparations/test-withdrawal/result')) {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      payoutReports.push(JSON.parse(Buffer.concat(chunks)));
+      response.end(JSON.stringify({ success: true, data: { recorded: true, state: 'BLOCKED' } }));
     } else if (request.url.endsWith('/match')) {
       const buffers = [];
       for await (const chunk of request) buffers.push(chunk);
@@ -374,6 +394,14 @@ if (args[0] === 'devices' && args[1] === '-l') {
     delayedDepositSubmitted = true;
     await page.getByRole('button', { name: 'Matched 10' }).waitFor({ timeout: 18_000 });
     assert.equal(seen.filter(event => event.txCode === receiptA2.code).length, submissions);
+    // A deliberately incomplete withdrawal must reach the paired phone card
+    // and stop at local validation before any payment is authorized.
+    queuedPayout = { id: 'test-withdrawal', phoneNumber: '', amount: '50.00' };
+    const reason = 'The withdrawal details are incomplete or invalid.';
+    await frontDesk.getByText(reason, { exact: true }).waitFor({ timeout: 12_000 });
+    assert.equal(await backup.getByText(reason, { exact: true }).count(), 0);
+    assert.deepEqual(payoutReports, [{ reason }]);
+    assert.equal(dispatchRequests, 0);
     assert.deepEqual(errors, []);
   } finally {
     await app.close();

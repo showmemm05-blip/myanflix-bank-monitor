@@ -3,6 +3,7 @@ const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { Ledger } = require('./ledger.cjs');
+const { prepareOrRecoverPayout, reportPayoutCheckpoint } = require('./payout-attempt.cjs');
 
 const { Server, baseUrlOf } = require('./server.cjs');
 const { BATCH_SIZE, flush, refreshStatuses } = require('./sync.cjs');
@@ -37,6 +38,8 @@ let accounts = [];
 let accountRequest;
 let activeSync = false;
 let syncGeneration = 0;
+let monitoringGeneration = 0;
+const pairingGenerations = new Map();
 let nextStatusRefresh = 0;
 let statusOffset = 0;
 const keepAwake = new Map();
@@ -248,6 +251,7 @@ function installHandlers() {
     const nextToken = entered || (baseUrl === ledger.state.settings.baseUrl ? token : undefined);
     if (!nextToken || nextToken.length < 32) throw new Error('Enter the Bank Monitor token from your MyanFlix server.');
     const settings = ledger.state.settings;
+    const generation = syncGeneration;
     if (
       baseUrl !== settings.baseUrl &&
       ledger.state.rows.some(
@@ -272,10 +276,14 @@ function installHandlers() {
       tokenEncrypted = (await safeStorage.encryptStringAsync(entered)).toString('base64');
     }
     const nextAccounts = await new Server(baseUrl, settings.monitorSerial, nextToken).accounts();
+    if (syncGeneration !== generation) throw new Error('The connection changed. Reopen Settings.');
+    if (baseUrl !== settings.baseUrl && Object.values(ledger.state.payouts ?? {}).some(payout => payout.baseUrl === settings.baseUrl)) {
+      throw new Error('Reconcile the pending payouts before changing the API address.');
+    }
     ledger.updateSettings({
       baseUrl,
       tokenEncrypted,
-      pairings: baseUrl !== settings.baseUrl ? [] : settings.pairings,
+      pairings: baseUrl !== settings.baseUrl ? [] : ledger.state.settings.pairings,
     });
     token = nextToken;
     accounts = nextAccounts;
@@ -298,6 +306,10 @@ function installHandlers() {
         throw new Error('MyanFlix connection changed. Choose the receiving account again.');
       const currentSettings = ledger.state.settings;
       const prior = ledger.pairingFor(phoneSerial);
+      const pending = ledger.payoutFor(phoneSerial);
+      if (pending && (pending.paymentAccountId !== selected.id || pending.baseUrl !== currentSettings.baseUrl)) {
+        throw new Error('Reconcile the pending withdrawal before pairing this phone to another account.');
+      }
       ledger.pairAccount({
         phoneSerial,
         model: current.model,
@@ -305,12 +317,16 @@ function installHandlers() {
         baseUrl: currentSettings.baseUrl,
         accountLabel: [selected.subname, selected.accountName].filter(Boolean).join(' · ') || selected.type,
       });
-      if (prior?.paymentAccountId !== selected.id) keepAwake.delete(phoneSerial);
+      if (prior?.paymentAccountId !== selected.id || prior.baseUrl !== currentSettings.baseUrl) {
+        keepAwake.delete(phoneSerial);
+        pairingGenerations.set(phoneSerial, (pairingGenerations.get(phoneSerial) ?? 0) + 1);
+      }
       void sync();
       return snapshot();
     }),
   );
   register('set-monitoring', value => {
+    if (monitoring !== (value === true)) monitoringGeneration++;
     monitoring = value === true;
     if (!monitoring) keepAwake.clear();
     return snapshot();
@@ -581,28 +597,37 @@ function schedulePayout({ serial, transportId }) {
     return;
   }
   const previous = payoutChecks.get(serial);
+  const uniquelyPaired = () => !ledger.state.settings.pairings.some(other =>
+    other.baseUrl === account.baseUrl && other.paymentAccountId === account.paymentAccountId && other.phoneSerial !== serial);
+  if (!pending && !uniquelyPaired()) {
+    payoutChecks.set(serial, { label: 'Pair this payout account with one phone before preparing a transfer' });
+    return;
+  }
   if (previous?.running || previous?.nextAt > Date.now()) return;
   const check = { label: previous?.label, running: true };
   payoutChecks.set(serial, check);
-  const active = () =>
-    monitoring &&
-    connectedDevice(serial, transportId) &&
-    ledger.pairingFor(serial)?.paymentAccountId === account.paymentAccountId &&
-    ledger.state.settings.baseUrl === account.baseUrl;
+  const connection = syncGeneration;
+  const monitoringSession = monitoringGeneration;
+  const pairingSession = pairingGenerations.get(serial);
+  const active = () => {
+    const pairing = ledger.pairingFor(serial);
+    return monitoring && monitoringGeneration === monitoringSession && syncGeneration === connection &&
+      pairingGenerations.get(serial) === pairingSession && Boolean(connectedDevice(serial, transportId)) &&
+      pairing?.paymentAccountId === account.paymentAccountId && pairing.baseUrl === account.baseUrl &&
+      ledger.state.settings.baseUrl === account.baseUrl;
+  };
   void (async () => {
     try {
       if (!active()) return;
       const api = server();
-      if (!pending?.reportPending && !pending?.evidence) {
-        const job = await api.claimPayout(account.paymentAccountId).catch(error => {
-          if (!pending) throw error;
-        });
-        if (!active()) return;
-        if (job) {
+      pending = await prepareOrRecoverPayout({
+        ledger, serial, account, api, active,
+        needsSelection: () => { check.label = 'Several withdrawals await receipts · select the paid transfer in MyanFlix admin'; },
+        stage: async (job, authorizeDispatch) => {
+          const canSend = () => active() && uniquelyPaired();
+          if (!canSend()) throw new phone.PayoutCheckError('The payout account pairing changed.');
           check.label = 'Checking a KBZPay payout';
           check.staging = true;
-          const startedAt = Date.now();
-          let reason;
           let stage;
           try {
             const request = {
@@ -612,35 +637,17 @@ function schedulePayout({ serial, transportId }) {
               phoneModel: account.model,
               hasAccountNotes: Boolean(ledger.accountNote(account)),
             };
-            stage = await withPhone(serial, () => phone.stagePayout(serial, transportId, request, active));
-          } catch (error) {
-            reason =
-              error instanceof phone.PayoutCheckError ? error.message : 'The KBZPay screen could not be verified.';
+            stage = await withPhone(serial, () => phone.stagePayout(serial, transportId, request, canSend, authorizeDispatch));
           } finally {
             check.staging = false;
           }
-          // If USB drops after the confirmation tap, keep waiting for the receipt.
-          if (reason && !active()) reason = 'The phone disconnected or monitoring paused during the payout check.';
-          pending = {
-            ...job,
-            paymentAccountId: account.paymentAccountId,
-            baseUrl: account.baseUrl,
-            startedAt,
-            readyAt: stage?.readyAt ?? Date.now(),
-            reportPending: true,
-            reason,
-          };
-          ledger.setPayout(serial, pending);
           if (stage?.pinPromptVisible) check.label = WAITING_FOR_PIN;
-        } else if (!pending) {
-          const receiptJob = await api.payoutWaitingForReceipt(account.paymentAccountId);
-          if (!receiptJob || !active()) return;
-          pending = { ...receiptJob, paymentAccountId: account.paymentAccountId, baseUrl: account.baseUrl };
-          ledger.setPayout(serial, pending);
-        }
-      }
+        },
+      });
+      if (!pending) return;
       let pinPromptVisible = false;
-      if (!pending.reason && !pending.evidence && active()) {
+      const canHaveReceipt = !pending.reason || pending.dispatchIntent || pending.protocolVersion !== 2;
+      if (canHaveReceipt && !pending.evidence && active()) {
         const result = await withPhone(serial, () =>
           phone.capturePayoutReceipt(serial, pending, active, PAYOUT_RECEIPT_WINDOW),
         ).catch(() => undefined);
@@ -669,15 +676,11 @@ function schedulePayout({ serial, transportId }) {
           scheduleReceiptCapture(connectedDevice(serial, transportId), true);
         }
       }
-      if (pending.reportPending) {
-        await api.reportPayout(pending.id, pending.reason);
-        if (pending.reason) {
-          check.label = pending.reason;
-          ledger.setPayout(serial, undefined);
-          return;
-        }
-        pending = { ...pending, reportPending: false };
-        ledger.setPayout(serial, pending);
+      const reportedReason = pending.reason;
+      pending = await reportPayoutCheckpoint(api, ledger, serial, pending);
+      if (!pending) {
+        check.label = reportedReason || 'Payout already reconciled';
+        return;
       }
       if (pending.evidence) {
         await api.savePayoutReceipt(
@@ -695,19 +698,37 @@ function schedulePayout({ serial, transportId }) {
           scheduleReceiptCapture(connectedDevice(serial, transportId), true);
         }
       } else {
+        const receiptOverdue = pending.readyAt + PAYOUT_RECEIPT_WINDOW <= Date.now();
+        if (receiptOverdue && !pending.receiptNeedsReview) {
+          pending = { ...pending, receiptNeedsReview: true, receiptReviewPending: true };
+          ledger.setPayout(serial, pending);
+        }
+        if (pending.receiptNeedsReview && !pending.receiptReviewPending) {
+          const status = await api.payoutAttemptStatus(pending.paymentAccountId, pending.id);
+          if (!status.job && ['BLOCKED', 'CLOSED', 'SETTLED', 'RECEIPT_SAVED'].includes(status.state)) {
+            ledger.setPayout(serial, undefined);
+            check.label = 'Payout reconciliation completed';
+            return;
+          }
+        }
         if (pending.receiptReviewPending) {
           await api.flagPayoutReceiptForReview(pending.id);
           pending = { ...pending, receiptReviewPending: false };
           ledger.setPayout(serial, pending);
         }
         if (pinPromptVisible) check.label = WAITING_FOR_PIN;
-        else if (pending.receiptNeedsReview || pending.readyAt + PAYOUT_RECEIPT_WINDOW <= Date.now()) {
+        else if (pending.receiptNeedsReview || receiptOverdue) {
           check.label = 'KBZPay payout receipt needs review';
         } else check.label = 'Payout prepared · waiting for the KBZPay receipt';
+        if (pending.expectedTxCode) check.label = 'Open the selected outgoing KBZPay receipt on this phone';
       }
     } catch (error) {
       if (error.status === 404 && !pending) return;
-      if (error.status === 409 && pending?.reportPending) ledger.setPayout(serial, undefined);
+      if (error.status === 409 && pending?.evidence) {
+        if (!pending.evidenceConflict) ledger.setPayout(serial, { ...pending, evidenceConflict: true });
+        check.label = 'Receipt needs bank review · verify the full transaction ID in MyanFlix admin';
+        return;
+      }
       check.label = 'Payout check paused · check the MyanFlix connection';
     } finally {
       check.running = false;

@@ -264,8 +264,11 @@ async function recognizeHomeLabel(png, mode, regions = []) {
   const { stdout } = await recognition;
   if (!stdout.trim()) return;
   const { x, y, amount } = JSON.parse(stdout);
-  if (mode === 'balance' || mode === 'wallet-fields') return amount;
-  return { x: Math.round(x * png.readUInt32BE(16)), y: Math.round(y * png.readUInt32BE(20)) };
+  if (mode === 'wallet-fields') return amount;
+  const point = Number.isFinite(x) && Number.isFinite(y)
+    ? { x: Math.round(x * png.readUInt32BE(16)), y: Math.round(y * png.readUInt32BE(20)) }
+    : undefined;
+  return mode === 'wallet-home' ? { balance: kyatMinor(amount), transfer: point } : point;
 }
 
 function walletRegions(hierarchy, width, height) {
@@ -296,12 +299,39 @@ function walletRegions(hierarchy, width, height) {
 }
 
 async function readWalletHome(serial) {
-  const layout = await onPhone(serial, 'shell', 'dumpsys', 'activity', 'top').catch(() => '');
   const png = await screenshot(serial);
+  const reading = await recognizeHomeLabel(png, 'wallet-home');
+  if (!reading?.transfer || reading.balance != null) return reading;
+  // Some versions render the integer and decimal as separate text fields.
+  const layout = await onPhone(serial, 'shell', 'dumpsys', 'activity', 'top').catch(() => '');
   const regions = walletRegions(layout, png.readUInt32BE(16), png.readUInt32BE(20));
-  const cropped = regions.length && (await recognizeHomeLabel(png, 'wallet-fields', regions));
-  const balance = kyatMinor(cropped || (await recognizeHomeLabel(png, 'balance')));
-  return { png, balance };
+  if (regions.length === 2) reading.balance = kyatMinor(await recognizeHomeLabel(png, 'wallet-fields', regions));
+  return reading;
+}
+
+async function verifyWalletHome(serial, home, amount, active) {
+  const required = kyatMinor(amount);
+  if (!required) throw new PayoutCheckError('The withdrawal amount is invalid.');
+  let previous;
+  let balanceVerified = false;
+  for (let attempt = 0; attempt < 4 && active(); attempt++) {
+    if ((await unlockedFocus(serial)) !== home || !active()) {
+      throw new PayoutCheckError('The phone screen or USB connection changed.');
+    }
+    const reading = await readWalletHome(serial);
+    if (reading?.balance != null && previous?.balance === reading.balance) {
+      if (reading.balance < required) throw new PayoutCheckError('The KBZPay account has insufficient funds.');
+      balanceVerified = true;
+      const first = previous.transfer;
+      const next = reading.transfer;
+      if (first && next && Math.abs(first.x - next.x) <= 8 && Math.abs(first.y - next.y) <= 8) return next;
+    }
+    previous = reading;
+  }
+  if (balanceVerified) throw new PayoutCheckError('The KBZPay Transfer button could not be verified.');
+  throw new PayoutCheckError(
+    'Couldn’t verify the wallet balance. Make the e-wallet balance visible on KBZPay Home and retry.',
+  );
 }
 
 function historyControl(xml) {
@@ -520,7 +550,8 @@ async function getEstimatedDigitOneCoords(serial) {
   };
 }
 
-async function stagePayout(serial, transportId, request, active) {
+async function stagePayout(serial, transportId, request, active, authorizeDispatch) {
+  if (typeof authorizeDispatch !== 'function') throw new PayoutCheckError('Payout authorization is unavailable.');
   const ledger = new Ledger(app.getPath('userData'));
 
   const { recipientName, phoneNumber: recipientPhone, amount } = request;
@@ -593,28 +624,7 @@ async function stagePayout(serial, transportId, request, active) {
     home = await waitForKPayScreen(serial, [HOME_ACTIVITY], active);
   }
   if (!home?.endsWith(HOME_ACTIVITY)) throw new PayoutCheckError('The phone needs to be on KBZPay Home or History.');
-  let previous;
-  let wallet;
-  for (let attempt = 0; attempt < 4 && active(); attempt++) {
-    if ((await unlockedFocus(serial)) !== home) break;
-    const reading = await readWalletHome(serial);
-    if (reading.balance == null) continue;
-    if (previous?.balance === reading.balance) {
-      wallet = reading;
-      break;
-    }
-    previous = reading;
-  }
-  if (!wallet)
-    throw new PayoutCheckError(
-      'Couldn’t verify the wallet balance. Make the e-wallet balance visible on KBZPay Home and retry.',
-    );
-  if (wallet.balance < kyatMinor(amount)) throw new PayoutCheckError('The KBZPay account has insufficient funds.');
-  const first = await recognizeHomeLabel(previous.png, 'transfer');
-  const transfer = first && (await recognizeHomeLabel(wallet.png, 'transfer'));
-  if (!transfer || Math.abs(first.x - transfer.x) > 8 || Math.abs(first.y - transfer.y) > 8) {
-    throw new PayoutCheckError('The KBZPay Transfer button could not be verified.');
-  }
+  const transfer = await verifyWalletHome(serial, home, amount, active);
   await checkedInput(home, 'tap', String(transfer.x), String(transfer.y));
 
   const numberScreen = await waitForKPayScreen(serial, [TRANSFER_ACTIVITY], active);
@@ -682,6 +692,9 @@ async function stagePayout(serial, transportId, request, active) {
 
   const checkout = await waitForKPayScreen(serial, [CHECKOUT_ACTIVITY], active);
   if (!checkout) throw new PayoutCheckError('KBZPay did not open the payment review.');
+  verifiedCheckoutButton(await readStage(checkout), request);
+  await authorizeDispatch();
+  // Check the review again in case it changed during the server round trip.
   const confirm = verifiedCheckoutButton(await readStage(checkout), request);
   await tapNode(checkout, confirm);
 
@@ -771,6 +784,8 @@ function receiptFields(xml, payout) {
       parsed.incoming ||
       parsed.multipleCodes ||
       !ready(parsed) ||
+      (payout.expectedTxCode && parsed.txCode.toUpperCase() !== payout.expectedTxCode.toUpperCase()) ||
+      !Number.isFinite(readySecond) ||
       kyatMinor(parsed.amount) !== kyatMinor(payout.amount) ||
       Date.parse(parsed.occurredAt) < readySecond ||
       Date.parse(parsed.occurredAt) > Date.now() + 60_000
@@ -1095,7 +1110,7 @@ async function capturePayoutReceipt(serial, payout, active, receiptWindow) {
   if (!success && !focus.endsWith(RECEIPT_ACTIVITY) && !focus.endsWith(TRANSFER_FORM_ACTIVITY)) return;
   const fields = receiptFields(xml, payout);
   const cutoff = Math.floor(payout.readyAt / 1000) * 1000 + receiptWindow;
-  if (!fields || (receiptWindow && Date.parse(fields.occurredAt) > cutoff)) {
+  if (!fields || (!payout.expectedTxCode && receiptWindow && Date.parse(fields.occurredAt) > cutoff)) {
     return success || focus.endsWith(RECEIPT_ACTIVITY) ? { needsReview: true } : undefined;
   }
   if (!active()) return;
@@ -1197,6 +1212,7 @@ module.exports = {
   capturePayoutReceipt,
   dismissPayoutReceipt,
   walletRegions,
+  verifyWalletHome,
   verifiedCheckoutButton,
   isPayoutPinPrompt,
   payoutKeypadDetails,
