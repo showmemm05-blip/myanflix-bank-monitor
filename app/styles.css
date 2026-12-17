@@ -56,16 +56,49 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .secondary { color: var(--muted); font-size: 12px; line-height: 1.5; }
 .connection .secondary, .connection .text-button { margin-top: 4px; }
 .dashboard-phones {
-  grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 235px), 1fr));
-  gap: 8px; margin: 0; padding: 0; list-style: none;
+  grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 13px; margin: 0; padding: 0; list-style: none;
 }
 .dashboard-phone {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px;
-  padding: 9px 11px; background: var(--white); border: 1px solid var(--line); border-radius: 8px;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-row: span 3; grid-template-rows: subgrid; row-gap: 0;
+  background: var(--white); border: 1px solid var(--line); border-radius: 10px;
 }
-.dashboard-phone-details { display: grid; overflow-wrap: anywhere; }
-.dashboard-phone-details strong { font-size: 13px; }
+.phone-heading {
+  grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: 10px; padding: 11px 15px; font-size: 15px; overflow-wrap: anywhere;
+}
+.phone-info, .wallet-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; }
+.open-banks:disabled {
+  display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; min-height: 32px; font-size: 12px;
+  color: #446860; border-color: #c9e0d9; background: #eff7f4; opacity: 1;
+}
+.open-banks::after { content: '↗'; font-size: 15px; line-height: 1; }
+.phone-heading:has(.usb-badge:not([data-state="device"])) .open-banks {
+  background: #f5f7f9; color: #647585; border-color: #e0e6eb;
+}
+.wallet-panel {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px;
+  padding: 15px 16px; border-top: 1px solid #e8edf1;
+}
+.wallet-icon {
+  display: grid; place-items: center; width: 35px; height: 35px; border-radius: 10px;
+  font-size: 19px; font-weight: 800; line-height: 1; color: #fff; background: #155abe;
+}
+.wallet-panel[data-wallet="WavePay"] .wallet-icon { background: #ffda35; color: #29261d; }
+.wallet-heading { font-size: 14px; }
+.wallet-status { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.wallet-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #9cabb6; }
+.wallet-status.active { color: #17675d; }
+.wallet-status.active::before { background: #169673; }
+.wallet-status.warning, .wallet-warning { color: #835215; }
+.wallet-status.warning::before { background: #c68122; }
+.dashboard-phone-details { display: grid; gap: 3px; overflow-wrap: anywhere; font-size: 12px; }
+.dashboard-phone-details:not(:empty) { margin-top: 4px; }
 .dashboard-phone-details .text-button { justify-self: start; text-align: left; }
+@media (min-width: 900px) {
+  .dashboard-phone:only-child { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-row: span 2; }
+  .dashboard-phone:only-child .wallet-panel + .wallet-panel { border-left: 1px solid #e8edf1; }
+}
 .account-note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .usb-badge {
   display: inline-flex; align-items: center; gap: 5px; border-radius: 5px; padding: 3px 6px;

@@ -92,10 +92,37 @@ const phoneConnectionLabels = {
   unknown: 'Status unavailable',
 };
 
+function alertStatus(device) {
+  if (device.state !== 'device') return 'Inactive';
+  if (!data.monitoring) return 'Paused';
+  if (!device.pairing) return 'Not paired';
+  if (device.listening === false) return 'Check alerts';
+  return device.listening ? 'Monitoring' : 'Checking';
+}
+
+function walletPanel(name, state, details) {
+  const panel = element('div', undefined, 'wallet-panel');
+  panel.dataset.wallet = name;
+  const icon = element('span', name[0], 'wallet-icon');
+  icon.setAttribute('aria-hidden', 'true');
+  const heading = element('div', undefined, 'wallet-heading');
+  const status = element('span', state, 'wallet-status');
+  if (state === 'Monitoring') status.classList.add('active');
+  if (state === 'Check alerts') status.classList.add('warning');
+  heading.append(element('strong', name), status);
+  const body = element('div', undefined, 'wallet-body');
+  body.append(heading);
+  if (details) body.append(details);
+
+  panel.append(icon, body);
+  return panel;
+}
+
 function renderDashboardPhones() {
   const phones = data.phones.toSorted((left, right) => left.serial.localeCompare(right.serial));
   const signature = JSON.stringify(phones.map(device => [
     device.serial, device.name, device.model, device.state, device.pairing?.accountLabel,
+    alertStatus(device), device.listening === false ? device.label : undefined,
     device.pairing?.paymentAccountId, device.pairing?.baseUrl, device.pinSaved,
     device.receiptStatus, device.tap?.label, device.payoutStatus, device.pairing?.notes,
   ]));
@@ -106,9 +133,26 @@ function renderDashboardPhones() {
   list.hidden = phones.length === 0;
   list.replaceChildren(...phones.map(device => {
     const item = element('li', undefined, 'dashboard-phone');
+    const header = element('div', undefined, 'phone-heading');
+    const info = element('div', undefined, 'phone-info');
+    const status = element('span', phoneConnectionLabels[device.state] ?? 'Offline', 'usb-badge');
+    status.dataset.state = device.state;
+    info.append(element('strong', device.name || phoneName(device)), status);
+    if (device.tap?.label) info.append(element('span', device.tap.label, 'secondary'));
+
+    // Preview only until both banks can be opened on this phone.
+    const open = element('button', 'Open banks', 'btn open-banks');
+    open.type = 'button';
+    open.disabled = true;
+    open.title = 'Opening KBZPay and WavePay together is coming soon';
+    open.setAttribute('aria-label', `Open banks on ${device.name || phoneName(device)}`);
+    header.append(info, open);
+
     const details = element('div', undefined, 'dashboard-phone-details');
-    details.append(element('strong', device.name || phoneName(device)));
-    details.append(element('span', device.pairing?.accountLabel ?? 'Awaiting pairing', 'secondary'));
+    if (device.pairing?.accountLabel) details.append(element('span', device.pairing.accountLabel, 'secondary'));
+    if (device.state === 'device' && data.monitoring && device.listening === false && device.label) {
+      details.append(element('span', device.label, 'wallet-warning'));
+    }
     const note = device.pairing?.notes;
     if (note) details.append(element('span', note, 'secondary account-note-text'));
     if (device.pairing) {
@@ -123,10 +167,7 @@ function renderDashboardPhones() {
     }
     if (device.receiptStatus) details.append(element('span', device.receiptStatus, 'secondary'));
     if (device.payoutStatus) details.append(element('span', device.payoutStatus, 'secondary'));
-    if (device.tap?.label) details.append(element('span', device.tap.label, 'secondary'));
-    const status = element('span', phoneConnectionLabels[device.state] ?? 'Offline', 'usb-badge');
-    status.dataset.state = device.state;
-    item.append(details, status);
+    item.append(header, walletPanel('KBZPay', alertStatus(device), details), walletPanel('WavePay', 'Coming soon'));
     return item;
   }));
 }

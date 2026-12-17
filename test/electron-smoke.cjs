@@ -84,6 +84,7 @@ if (args[0] === 'devices' && args[1] === '-l') {
   const selected = fs.existsSync(state) ? phone.receipts[Number(fs.readFileSync(state, 'utf8'))] : undefined;
   const history = !phone.startOnHome || fs.existsSync(state + '.history');
   const outside = phone.startOutside && !fs.existsSync(state + '.launched');
+  const chat = phone.chatOver && !outside && !fs.existsSync(state + '.leftChat');
   const olderPage = phone.pageHistory && fs.existsSync(state + '.older');
   const visibleReceipts = phone.pageHistory ? [phone.receipts[olderPage ? 1 : 0]] : phone.receipts;
   const command = args.slice(2).join(' ');
@@ -93,7 +94,9 @@ if (args[0] === 'devices' && args[1] === '-l') {
       console.log('mCurrentFocus=null');
     } else {
       const activity = selected ? 'HistoryDetailActivity' : history ? 'RecordActivity' : 'MainActivityNew';
-      const component = outside ? 'com.example.launcher/.Home' : 'com.kbzbank.kpaycustomer/com.huawei.kbz.ui.' + activity;
+      const component = outside ? 'com.example.launcher/.Home'
+        : chat ? 'com.kbzbank.kpaycustomer/com.huawei.kbz.chat.chat_room.ChatActivity'
+        : 'com.kbzbank.kpaycustomer/com.huawei.kbz.ui.' + activity;
       console.log('mCurrentFocus=Window{fake u0 ' + component + '}');
     }
   } else if (command === 'shell dumpsys power') {
@@ -103,6 +106,15 @@ if (args[0] === 'devices' && args[1] === '-l') {
   else if (command === 'shell dumpsys trust') console.log('User 0 (current) deviceLocked=' + Boolean(phone.locked));
   else if (command.startsWith('shell am start ') && outside && !phone.locked && command.endsWith('-p com.kbzbank.kpaycustomer')) {
     fs.writeFileSync(state + '.launched', 'yes');
+  }
+  else if (chat && !phone.locked && command === 'shell input keyevent KEYCODE_BACK') {
+    fs.writeFileSync(state + '.leftChat', phone.chatOver);
+    if (phone.chatOver === 'history') fs.writeFileSync(state + '.history', 'yes');
+    fs.writeFileSync(state + '.transition', 'yes');
+  }
+  else if (chat) {
+    fs.writeFileSync(state + '.unexpectedChatAction', 'yes');
+    process.exit(1);
   }
   else if (command.startsWith('exec-out cat ')) console.log(selected ? receiptXML(selected) : history ? historyXML(visibleReceipts, phone.pageHistory) : homeXML());
   else if (command === 'exec-out screencap -p' && selected) process.stdout.write(fs.readFileSync(process.env.FAKE_ADB_PNG));
@@ -347,14 +359,14 @@ if (args[0] === 'devices' && args[1] === '-l') {
       time: Date.parse(`2026-11-30T${receipt.time}+06:30`),
     });
     const burstA = {
-      ...phoneA, transport: 103, startOnHome: true, pageHistory: true, receipts: [receiptA, receiptA2],
+      ...phoneA, transport: 103, chatOver: 'home', startOnHome: true, pageHistory: true, receipts: [receiptA, receiptA2],
       dump: notificationDump(...alerts, fixtureAlert(5, receiptA), {
         id: 6, text: 'Received', title: 'Transaction Message',
         time: Date.parse(`${today.split('/').reverse().join('-')}T09:18:02+06:30`),
       }),
     };
     const burstB = {
-      ...phoneB, startOnHome: true, startOutside: true, receipts: [receiptB, wrongReceipt], dump: notificationDump(...secondAlerts, {
+      ...phoneB, chatOver: 'history', startOnHome: true, startOutside: true, receipts: [receiptB, wrongReceipt], dump: notificationDump(...secondAlerts, {
         id: 4, text: `You received ${receiptB.amount} MMK`, time: Date.parse('2026-11-30T09:19:14+06:30'),
       },
       fixtureAlert(5, wrongReceipt, 'KBZ0000009')),
@@ -382,6 +394,11 @@ if (args[0] === 'devices' && args[1] === '-l') {
       const event = seen.find(entry => entry.txCode === receipt.code);
       return { key: event.idempotencyKey, serial: event.deviceSerial, size: Buffer.from(png, 'base64').length };
     });
+    for (const phone of [burstA, burstB]) {
+      const view = path.join(temporary, phone.serial + '.view');
+      assert.equal(fs.readFileSync(view + '.leftChat', 'utf8'), phone.chatOver);
+      assert.equal(fs.existsSync(view + '.unexpectedChatAction'), false, 'Chat only receives Back.');
+    }
     const fromPlainAlert = seen.find(event => event.txCode === receiptA2.code);
     assert.equal(fromPlainAlert.amount, receiptA2.amount);
     assert.equal(fromPlainAlert.counterparty, 'Sample Sender');
@@ -394,6 +411,19 @@ if (args[0] === 'devices' && args[1] === '-l') {
     delayedDepositSubmitted = true;
     await page.getByRole('button', { name: 'Matched 10' }).waitFor({ timeout: 18_000 });
     assert.equal(seen.filter(event => event.txCode === receiptA2.code).length, submissions);
+    const performanceLog = fs.readFileSync(path.join(temporary, 'profile', 'deposit-performance.jsonl'), 'utf8');
+    for (const sensitive of [phoneA.serial, phoneB.serial, receiptA.code, receiptA2.code, receiptB.code, 'Sample Sender', 'test-token']) {
+      assert.ok(!performanceLog.includes(sensitive), 'Timing records must not include any transaction or device data.');
+    }
+    const timings = performanceLog.trim().split('\n').map(line => JSON.parse(line));
+    const saved = timings.filter(entry => entry.result === 'saved');
+    assert.equal(saved.length, 3);
+    assert.ok(timings.some(entry => entry.result === 'detected' && entry.ms.notificationRead >= 0));
+    for (const entry of saved) {
+      assert.ok(entry.ms.screenshot >= 0 && entry.ms.receiptVerify >= 0 && entry.ms.save >= 0);
+      assert.ok(entry.xmlReads >= 2 && entry.fileFallbacks > 0);
+      assert.ok(timings.some(item => item.attempt === entry.attempt && item.result === 'uploaded'));
+    }
     // A deliberately incomplete withdrawal must reach the paired phone card
     // and stop at local validation before any payment is authorized.
     queuedPayout = { id: 'test-withdrawal', phoneNumber: '', amount: '50.00' };

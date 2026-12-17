@@ -8,12 +8,13 @@ const { prepareOrRecoverPayout, reportPayoutCheckpoint } = require('./payout-att
 const { Server, baseUrlOf } = require('./server.cjs');
 const { BATCH_SIZE, flush, refreshStatuses } = require('./sync.cjs');
 const { digest, manualFields, parseReceipt, ready, receiptMatches, keyFor } = require('./payments.cjs');
+const { depositBatch, retryDelay, RECOVERY_INTERVAL } = require('./deposit-history.cjs');
+const { createDepositMonitor } = require('./deposit-performance.cjs');
 const phone = require('./phone.cjs');
 
 const ORIGIN = 'bank-monitor://desktop';
 const assets = new Set(['/index.html', '/styles.css', '/renderer.js']);
 const TAP_INTERVAL = 4 * 60_000;
-const RECEIPT_RETRY = 10_000;
 const STATUS_REFRESH_INTERVAL = 15_000;
 const MAX_SCREENSHOT = 5 * 1024 * 1024;
 const PAYOUT_POLL_INTERVAL = 5_000;
@@ -31,6 +32,7 @@ const seenPhones = new Map();
 const phoneQueues = new Map();
 const notificationReads = new Map();
 const receiptChecks = new Map();
+let depositMonitor;
 const payoutChecks = new Map();
 let monitoring = true;
 let serverStatus = 'Connect to MyanFlix in Settings';
@@ -438,6 +440,7 @@ async function readNotifications({ serial, transportId }) {
   const baseUrl = ledger.state.settings.baseUrl;
   const account = ledger.pairingFor(serial);
   try {
+    const detected = depositMonitor.notificationPoll();
     const { events, hidden } = await phone.notifications(serial);
     const device = connectedDevice(serial, transportId);
     if (!device || !monitoring) return;
@@ -447,7 +450,10 @@ async function readNotifications({ serial, transportId }) {
       (!account || account.paymentAccountId === current?.paymentAccountId)
     ) {
       const added = ledger.ingestAlerts(current ?? { phoneSerial: serial }, events);
-      if (added) scheduleReceiptCapture(device, true);
+      if (added) {
+        detected();
+        scheduleReceiptCapture(device, true);
+      }
     }
     device.label = hidden ? 'Some KPay alerts are hidden' : 'Reading KPay alerts over USB';
     device.listening = !hidden;
@@ -488,17 +494,36 @@ function payoutOwnsScreen(serial) {
 
 function scheduleReceiptCapture({ serial, transportId }, expedite = false) {
   const previous = receiptChecks.get(serial);
-  const check = previous?.transportId === transportId ? previous : undefined;
   const account = ledger.pairingFor(serial);
-  if (
-    check?.running ||
-    (!expedite && check?.retryAt > Date.now()) ||
-    !account ||
-    payoutOwnsScreen(serial) ||
-    !ledger.state.rows.some(row => awaitsScreenshot(row, account))
-  )
-    return;
-  const active = { running: true, transportId, label: 'Checking KPay receipts' };
+  if (!account) return;
+  const check =
+    previous &&
+    previous.transportId === transportId &&
+    previous.paymentAccountId === account.paymentAccountId &&
+    previous.baseUrl === account.baseUrl
+      ? previous
+      : undefined;
+  // A notification can arrive while an old History page is being read.
+  // Yield before another gesture and re-plan as soon as the current read ends.
+  if (expedite && check) check.incoming = true;
+  if (check?.running || payoutOwnsScreen(serial)) return;
+  const restart = expedite || check?.incoming;
+  if (!restart && check?.retryAt > Date.now()) return;
+  const pending = ledger.state.rows.filter(row => awaitsScreenshot(row, account));
+  const scan = !restart && check ? check.scan : {};
+  if (restart && check?.scan?.depth) scan.depth = check.scan.depth;
+  if (!pending.length && !scan.depth) return;
+  const batch = depositBatch(pending);
+  if (scan.depth && !batch.recent && (check?.recent || !pending.length)) scan.returning = true;
+  if (!batch.recent && !restart && !scan.depth && check?.recoverAt > Date.now()) return;
+  const active = {
+    running: true,
+    transportId,
+    paymentAccountId: account.paymentAccountId,
+    baseUrl: account.baseUrl,
+    chatBackIds: check?.chatBackIds,
+    label: 'Checking KPay receipts',
+  };
   receiptChecks.set(serial, active);
   const samePhone = () => {
     const current = ledger.pairingFor(serial);
@@ -508,19 +533,39 @@ function scheduleReceiptCapture({ serial, transportId }, expedite = false) {
       current.paymentAccountId === account.paymentAccountId
     );
   };
-  const shouldCapture = () => monitoring && samePhone() && !payoutOwnsScreen(serial);
+  const generation = monitoringGeneration;
+  const shouldCapture = () =>
+    monitoring && generation === monitoringGeneration && samePhone() && !payoutOwnsScreen(serial);
+  const canNavigate = () => !active.incoming && shouldCapture();
+  // Recheck the live ledger at the gesture, after any queued device work.
+  // Keep one attempt per pending batch across retries and History resets.
+  const claimChatBack = () => {
+    if (!canNavigate() || receiptChecks.get(serial) !== active || scan.returning) return false;
+    const eligible = new Set(batch.searchable.map(row => row.id));
+    const waiting = ledger.state.rows.filter(row => awaitsScreenshot(row, account));
+    if (!waiting.some(row => eligible.has(row.id) && !active.chatBackIds?.has(row.id))) return false;
+    active.chatBackIds = new Set(waiting.map(row => row.id));
+    return true;
+  };
+  const timing = depositMonitor.begin();
   void withPhone(serial, async () => {
+    timing.queued();
+    let recorded;
     let saved = false;
-    let cursor = check?.cursor ?? 0;
-    const scan = { ...check?.scan, fastRetry: false };
+    let interrupted = false;
+    scan.fastRetry = false;
     let label = 'Waiting for a matching KPay receipt';
     try {
-      if (!shouldCapture()) return;
-      const pending = ledger.state.rows.filter(row => awaitsScreenshot(row, account));
-      if (!pending.length) return;
-      cursor %= pending.length;
-      const order = [...pending.slice(cursor), ...pending.slice(0, cursor)];
-      const receipt = await phone.capturePendingReceipt(serial, order, shouldCapture, samePhone, scan);
+      if (!canNavigate()) return;
+      const receipt = await phone.capturePendingReceipt(
+        serial,
+        batch,
+        shouldCapture,
+        canNavigate,
+        scan,
+        claimChatBack,
+        timing,
+      );
       if (!receipt || !shouldCapture()) return;
       const { id, fields, png, historyVerified } = receipt;
       const row = ledger.state.rows.find(item => item.id === id);
@@ -537,26 +582,38 @@ function scheduleReceiptCapture({ serial, transportId }, expedite = false) {
         ledger.state.rows.some(item => item.id !== id && item.baseUrl === account.baseUrl && item.key === key)
       )
         return;
+      const endSave = timing.start('save');
       requireVisibleImage(png);
       const evidence = digest(serial, fields.txCode, png.toString('base64'));
       ledger.saveEvidence(evidence, png);
       if (row.status === 'needs-receipt') ledger.complete(id, fields, evidence);
       else ledger.addReceipts(account, [{ fields, evidence, source: 'Phone receipt' }]);
+      endSave();
+      recorded = { detectedAt: row.capturedAt, postedAt: row.postedAt, evidence };
       saved = true;
     } catch (error) {
+      interrupted = true;
       label = error instanceof phone.ReceiptScreenError ? error.message : 'Waiting for a readable KPay receipt';
     } finally {
-      if (receiptChecks.get(serial) === active) {
-        receiptChecks.set(serial, {
-          transportId,
-          scan,
-          retryAt: saved || scan.fastRetry ? 0 : Date.now() + RECEIPT_RETRY,
-          cursor: saved ? 0 : cursor + 1,
-          label: saved ? 'Receipt captured' : label,
-        });
+      if (batch.recent || saved || !batch.historyOnly) {
+        const result = saved ? 'saved' : interrupted ? 'error' : !canNavigate() ? 'interrupted' : 'waiting';
+        timing.finish(result, recorded?.detectedAt, recorded?.postedAt, recorded?.evidence);
       }
-      if (saved) {
-        void sync();
+      if (saved) void sync();
+      if (receiptChecks.get(serial) !== active) return;
+      const now = Date.now();
+      const cooldown = retryDelay(batch, scan, saved, interrupted);
+      receiptChecks.set(serial, {
+        ...active,
+        running: false,
+        recent: batch.recent,
+        scan: cooldown === RECOVERY_INTERVAL || (scan.returning && !scan.depth) ? {} : scan,
+        retryAt: now + cooldown,
+        // Give a burst of new deposits a quiet period before old recovery.
+        recoverAt: batch.recent ? now + 60_000 : 0,
+        label: saved ? 'Receipt captured' : label,
+      });
+      if (saved || active.incoming) {
         const device = samePhone() && connectedDevice(serial, transportId);
         if (monitoring && device) scheduleReceiptCapture(device);
       }
@@ -803,7 +860,7 @@ async function sync(force = false) {
     const client = server();
     if (force || !accounts.length) await refreshAccounts();
     if (generation !== syncGeneration) return;
-    await flush(client, ledger);
+    await flush(client, ledger, undefined, depositMonitor);
     if (generation === syncGeneration && tracked.length) {
       const start = statusOffset % tracked.length;
       const batch = tracked.slice(start, start + BATCH_SIZE);
@@ -841,6 +898,7 @@ function openWindow() {
 
 async function launch() {
   ledger = new Ledger(app.getPath('userData'));
+  depositMonitor = createDepositMonitor(app.getPath('userData'));
 
   const envApi = baseUrlOf(process.env.BANK_MONITOR_API_URL ?? 'http://localhost:3001/api');
   if (

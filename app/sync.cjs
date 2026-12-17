@@ -66,7 +66,8 @@ async function refreshStatuses(server, ledger, rows) {
   if (updates.size) ledger.updateRows(updates);
 }
 
-async function submit(server, ledger, rows) {
+async function submit(server, ledger, rows, depositMonitor) {
+  const endSubmit = depositMonitor?.network('submit', rows.length === 1 ? rows[0].evidence : undefined);
   let updates;
   try {
     const results = await server.match(rows);
@@ -82,10 +83,11 @@ async function submit(server, ledger, rows) {
       return [row.id, patch];
     });
   } catch (error) {
+    endSubmit?.(false, error.status === 400 ? (rows.length > 1 ? 'split' : 'rejected') : 'retry');
     if (error.status === 400 && rows.length > 1) {
       const midpoint = Math.floor(rows.length / 2);
-      await submit(server, ledger, rows.slice(0, midpoint));
-      await submit(server, ledger, rows.slice(midpoint));
+      await submit(server, ledger, rows.slice(0, midpoint), depositMonitor);
+      await submit(server, ledger, rows.slice(midpoint), depositMonitor);
       return;
     }
     updates = rows.map(row => [row.id, error.status === 400
@@ -95,15 +97,16 @@ async function submit(server, ledger, rows) {
     if (error.status !== 400) throw error;
     return;
   }
+  endSubmit?.(true);
   ledger.updateRows(new Map(updates));
 }
 
-async function flush(server, ledger, onChanged = () => {}) {
+async function flush(server, ledger, onChanged = () => {}, depositMonitor) {
   const now = Date.now();
   const local = row => row.baseUrl === server.baseUrl && row.nextAttempt <= now;
   const rows = ledger.state.rows.filter(row => local(row) && (row.status === 'queued' || row.detailsPending));
   for (let cursor = 0; cursor < rows.length; cursor += BATCH_SIZE) {
-    await submit(server, ledger, rows.slice(cursor, cursor + BATCH_SIZE));
+    await submit(server, ledger, rows.slice(cursor, cursor + BATCH_SIZE), depositMonitor);
     onChanged();
   }
   const uploads = ledger.state.rows.filter(row =>
@@ -113,12 +116,14 @@ async function flush(server, ledger, onChanged = () => {}) {
   if (uploads.length) {
     const row = uploads[0];
     let patch;
+    const endUpload = depositMonitor?.network('upload', row.evidence);
     try {
       await server.upload(row, ledger.evidenceFile(row.evidence));
       patch = { evidenceUploaded: true, screenshotWanted: false, reason: undefined, attempts: 0, nextAttempt: 0 };
     } catch (error) {
       patch = retryFields(row, error instanceof ServerError ? error.message : 'Receipt image upload needs attention.');
     }
+    endUpload?.(patch.evidenceUploaded === true);
     ledger.updateRows(new Map([[row.id, patch]]));
     onChanged();
   }

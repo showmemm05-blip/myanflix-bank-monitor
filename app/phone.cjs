@@ -1,12 +1,14 @@
 const path = require('node:path');
-const { app } = require('electron');
+const { app, nativeImage } = require('electron');
 const os = require('node:os');
 const fs = require('node:fs');
 const { execFile } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
 const { SaxesParser } = require('saxes');
-const { digest, parseReceipt, ready, receiptMatches, receiptTimeMatches, historyTime } = require('./payments.cjs');
+const { planDepositHistory } = require('./deposit-history.cjs');
+const { historyRefresh, historyRegion, receiptRegion, stableRegion } = require('./deposit-screen.cjs');
+const { digest, parseReceipt, ready, receiptMatches, historyTime } = require('./payments.cjs');
 const { KPAY, parseNotifications } = require('./notifications.cjs');
 const { Ledger } = require('./ledger.cjs');
 const exec = promisify(execFile);
@@ -376,9 +378,12 @@ async function openHistoryFromHome(serial, focus, shouldContinue) {
   return waitForKPayScreen(serial, [HISTORY_ACTIVITY], shouldContinue);
 }
 
-async function openReceiptScreen(serial, shouldCapture) {
+const DEPOSIT_CHAT = `${KPAY}/com.huawei.kbz.chat.chat_room.ChatActivity`;
+
+async function openReceiptScreen(serial, shouldCapture, historyOnly, claimChatBack, scan) {
   if (!shouldCapture()) return;
   let focus = await unlockedFocus(serial);
+  if (historyOnly && (!focus.startsWith(KPAY + '/') || !focus.endsWith(HISTORY_ACTIVITY))) return;
   if (!focus.startsWith(KPAY + '/')) {
     if ((await unlockedFocus(serial)) !== focus || !shouldCapture()) return;
     await onPhone(
@@ -394,8 +399,18 @@ async function openReceiptScreen(serial, shouldCapture) {
       '-p',
       KPAY,
     );
-    focus = await waitForKPayScreen(serial, [HOME_ACTIVITY, HISTORY_ACTIVITY, RECEIPT_ACTIVITY], shouldCapture);
+    focus = await waitForKPayScreen(serial, [HOME_ACTIVITY, HISTORY_ACTIVITY, RECEIPT_ACTIVITY, DEPOSIT_CHAT], shouldCapture);
     if (!focus) throw new ReceiptScreenError('Waiting for a signed-in KPay screen');
+  }
+  if (focus === DEPOSIT_CHAT) {
+    // A received-payment notification can open Chat over History. Check
+    // focus twice without reading messages or taking a screenshot of Chat.
+    if (!shouldCapture() || (await unlockedFocus(serial, true)) !== DEPOSIT_CHAT || !shouldCapture()) return;
+    if (!claimChatBack?.()) throw new ReceiptScreenError('Waiting for KPay History after Chat');
+    await onPhone(serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK');
+    Object.assign(scan, { tried: [], page: undefined, direction: undefined, refreshedAt: undefined });
+    focus = await waitForKPayScreen(serial, [HISTORY_ACTIVITY, HOME_ACTIVITY], shouldCapture);
+    if (!focus || !shouldCapture()) return;
   }
   if (focus.endsWith(HOME_ACTIVITY)) {
     focus = await openHistoryFromHome(serial, focus, shouldCapture);
@@ -407,8 +422,7 @@ async function openReceiptScreen(serial, shouldCapture) {
   ) {
     throw new ReceiptScreenError('Receipt capture paused · KPay is on another screen');
   }
-  const view = await hierarchy(serial);
-  if (view.focus === focus && shouldCapture()) return view;
+  if (shouldCapture()) return focus;
 }
 
 async function keepScreenAwake(serial, transportId, shouldTap) {
@@ -877,39 +891,7 @@ function historyPayments({ nodes, parents, width, height }, direction) {
   });
 }
 
-function findReceiptTarget(history, pending) {
-  const candidates = historyPayments(history, 'received');
-  // A plain "received" alert may only use the bank time after the History
-  // entry and its opened detail screen agree. Try alerts with identifiers first.
-  const preferred = pending.toSorted(
-    (a, b) => Number(Boolean(b.txCode || b.amount)) - Number(Boolean(a.txCode || a.amount)),
-  );
-  for (const row of preferred) {
-    const matches = candidates.filter(
-      ({ payment }) => (!row.amount || payment.amount === row.amount) && receiptTimeMatches(row, payment),
-    );
-    if (matches.length === 1) return { id: row.id, ...matches[0] };
-  }
-}
-
-function historySwipe(history, pending, scan) {
-  const now = Date.now();
-  const recent = pending.some(row => {
-    const age = now - Date.parse(row.postedAt);
-    return age >= 0 && age < 120_000;
-  });
-  const refresh =
-    (recent || scan.nextRefresh === undefined) &&
-    now >= (scan.nextRefresh ?? 0) &&
-    bounds(history.nodes.find(node => node['resource-id'] === `${KPAY}:id/refreshLayout`) ?? {});
-  if (refresh && refresh[3] - refresh[1] > 100) {
-    scan.nextRefresh = now + 30_000;
-    scan.fastRetry = true;
-    const [left, top, right, bottom] = refresh;
-    const x = Math.floor((left + right) / 2);
-    return [x, Math.floor(top + (bottom - top) * 0.12), x, Math.floor(top + (bottom - top) * 0.48)];
-  }
-
+function depositHistoryAction(history, batch, scan) {
   const fields = history.nodes.filter(node => HISTORY_FIELDS.has(node['resource-id']?.split('/').at(-1)));
   const scrollable = fields
     .map(node => {
@@ -918,17 +900,37 @@ function historySwipe(history, pending, scan) {
       }
     })
     .find(Boolean);
-  if (!scrollable) return;
-  const [left, top, right, bottom] = bounds(scrollable) ?? [];
-  if (!(right - left > history.width / 2 && bottom - top > 120 && bottom <= history.height)) return;
-  const page = digest(fields.map(node => [node['resource-id'], node.text, node.bounds]));
-  scan.fastRetry = scan.page !== page;
-  if (!scan.fastRetry) scan.towardOlder = scan.towardOlder === false;
-  scan.page = page;
+  const region = node => {
+    const rect = bounds(node ?? {});
+    if (!rect) return;
+    const [left, top, right, bottom] = rect;
+    if (right <= history.width && right - left > history.width / 2 && bottom - top > 120 && bottom <= history.height)
+      return rect;
+  };
+  const list = region(scrollable);
+  const refresh = region(history.nodes.find(node => node['resource-id'] === `${KPAY}:id/refreshLayout`));
+  const candidates = historyPayments(history, 'received');
+  // Outgoing transfers also bound the time range on a mixed page. They
+  // never become candidates for a deposit.
+  const times = [...candidates, ...historyPayments(history, 'sent')].map(item => Date.parse(item.payment.occurredAt));
+  const next = { ...scan };
+  const { target, direction } = planDepositHistory(
+    batch,
+    {
+      candidates,
+      times,
+      canScroll: !!list,
+      canRefresh: !!refresh,
+      signature: digest(fields.map(node => [node['resource-id'], node.text, node.bounds])),
+    },
+    next,
+  );
+  if (!direction) return { target, next };
+  const [left, top, right, bottom] = direction === 'newer' ? (list ?? refresh) : list;
   const x = Math.floor((left + right) / 2);
   const upper = Math.floor(top + (bottom - top) * 0.2);
   const lower = Math.floor(top + (bottom - top) * 0.8);
-  return scan.towardOlder === false ? [x, upper, x, lower] : [x, lower, x, upper];
+  return { next, swipe: direction === 'newer' ? [x, upper, x, lower] : [x, lower, x, upper] };
 }
 
 function payoutHistoryTargets(history, payout, receiptWindow) {
@@ -1145,28 +1147,156 @@ async function dismissPayoutReceipt(serial, transportId, payout, active) {
   return waitForKPayScreen(serial, [HOME_ACTIVITY], active);
 }
 
-async function capturePendingReceipt(serial, pending, shouldCapture, canReturn = shouldCapture, scan = {}) {
-  const initial = await openReceiptScreen(serial, shouldCapture);
-  if (!initial) return;
-  let view = initial;
-  let target;
-  if (initial.focus.endsWith(HISTORY_ACTIVITY)) {
-    const history = inspectKPayScreen(initial.xml);
-    target = findReceiptTarget(history, pending);
-    const swipe = !target && historySwipe(history, pending, scan);
-    if (!target && !swipe) return;
-    const current = await hierarchy(serial);
-    if (current.focus !== initial.focus || current.xml !== initial.xml || !shouldCapture()) return;
-    if (swipe) {
-      await onPhone(serial, 'shell', 'input', 'swipe', ...swipe.map(String), '450');
+// Only an incoming notification without a bank timestamp needs a mandatory
+// refresh. Read the focused History activity alone, never another activity.
+async function refreshNewDeposit(serial, focus, batch, scan, active) {
+  if (!batch.quick || batch.rows[0]?.occurredAt || scan.refreshedAt != null || scan.returning) return;
+  const [appId, activity, extra] = focus.split('/');
+  if (appId !== KPAY || extra !== undefined || !/^[\w.]+$/.test(activity) || !activity?.endsWith(HISTORY_ACTIVITY))
+    return;
+  const layout = await adb(['-s', serial, 'shell', 'dumpsys', 'activity', focus], {
+    timeout: 700,
+    maxBuffer: 1024 * 1024,
+  }).catch(() => '');
+  const gesture = historyRefresh(layout, focus);
+  if (!gesture || !active() || (await unlockedFocus(serial)) !== focus || !active()) return;
+  await onPhone(serial, 'shell', 'input', 'swipe', ...gesture.map(String), '350');
+  scan.refreshedAt = Date.now();
+  scan.direction = 'newer';
+  if (scan.depth) scan.depth--;
+}
+
+// Stream the deposit hierarchy directly over USB so we don't need a file,
+// cat and rm on every read. Older Android builds can still use the file reader.
+async function depositHierarchy(serial, focus, active, timing) {
+  if (!active() || (await unlockedFocus(serial)) !== focus || !active()) return;
+  timing.xml();
+  const data = await adb(['-s', serial, 'exec-out', 'uiautomator', 'dump', '/dev/tty'], { timeout: 5000 }).catch(
+    () => '',
+  );
+  if (!active() || (await unlockedFocus(serial)) !== focus || !active()) return;
+  const direct = depositXml(data);
+  if (direct) return { focus, xml: direct };
+  timing.xml(true);
+  const view = await hierarchy(serial);
+  if (view.focus !== focus || !active()) return;
+  const xml = depositXml(view.xml);
+  if (xml) return { focus, xml };
+}
+
+function depositXml(data) {
+  const start = data.indexOf('<hierarchy');
+  const end = data.indexOf('</hierarchy>');
+  if (start >= 0 && end > start) return data.slice(start, end + '</hierarchy>'.length);
+}
+
+// Sample later in the Android read so the refresh/transition has time to
+// settle. A reference that finishes after the XML is never trusted.
+async function depositView(serial, focus, active, quick, timing) {
+  if (!active()) return;
+  if (!quick || !nativeImage) {
+    const view = await depositHierarchy(serial, focus, active, timing);
+    if (view) return { ...view, missing: 'not-recent' };
+    return;
+  }
+  const controller = new AbortController();
+  const { signal } = controller;
+  const screen = depositHierarchy(serial, focus, active, timing).finally(() => controller.abort());
+  const sample = delay(1050, undefined, { signal }).then(async () => {
+    if (!active() || (await unlockedFocus(serial)) !== focus || signal.aborted || !active()) return;
+    const frame = await screenshot(serial);
+    if (!signal.aborted) return frame;
+  });
+  const [result, reference] = await Promise.allSettled([screen, sample]);
+  if (result.status === 'rejected') throw result.reason;
+  if (!result.value || !active()) return;
+  const missing =
+    reference.status === 'rejected' && reference.reason?.name !== 'AbortError' ? 'reference-error' : 'reference-late';
+  return { ...result.value, frame: reference.value, missing };
+}
+
+// No tolerance for changed pixels in a relevant field. The fallback still
+// requires the original XML and foreground activity to match exactly.
+async function depositUnchanged(serial, view, frame, active, timing, region) {
+  if (!active()) return false;
+  const stage = view.focus.endsWith(HISTORY_ACTIVITY) ? 'history' : 'receipt';
+  let reason = view.missing;
+  if (
+    view.frame &&
+    stableRegion(nativeImage, view.frame, frame, region(), why => {
+      reason = why;
+    })
+  ) {
+    timing.check(stage, 'stable');
+    return (await unlockedFocus(serial)) === view.focus && active();
+  }
+  timing.check(stage, reason);
+  const current = await depositHierarchy(serial, view.focus, active, timing);
+  const same = current?.xml === view.xml && active();
+  timing.recheck(stage, same);
+  return same;
+}
+
+async function capturePendingReceipt(serial, batch, shouldCapture, canNavigate, scan, claimChatBack, timing) {
+  const { pending } = batch;
+  const focus = await timing.measure('open', () =>
+    openReceiptScreen(serial, canNavigate, batch.historyOnly, claimChatBack, scan),
+  );
+  if (!focus || !canNavigate()) return;
+  if (focus.endsWith(HISTORY_ACTIVITY)) {
+    await timing.measure('refresh', () => refreshNewDeposit(serial, focus, batch, scan, canNavigate));
+    if (!canNavigate()) return;
+    const current = await unlockedFocus(serial);
+    if (current !== focus) {
+      if (current === DEPOSIT_CHAT) scan.fastRetry = true;
       return;
     }
-    await onPhone(serial, 'shell', 'input', 'tap', String(target.x), String(target.y));
-    if (!(await waitForKPayScreen(serial, [RECEIPT_ACTIVITY], shouldCapture))) return;
-    view = await hierarchy(serial);
+  }
+  const onHistory = focus.endsWith(HISTORY_ACTIVITY);
+  const initial = await timing.measure(onHistory ? 'historyRead' : 'receiptRead', () =>
+    depositView(serial, focus, canNavigate, batch.quick && onHistory, timing),
+  );
+  if (!initial || !canNavigate()) return;
+  let view = initial;
+  let target;
+  if (onHistory) {
+    const history = inspectKPayScreen(initial.xml);
+    const action = depositHistoryAction(history, batch, scan);
+    if (action.swipe) {
+      // The History hierarchy just verified focus and the scroll region.
+      // Check the foreground again immediately before moving the list.
+      if ((await unlockedFocus(serial)) !== initial.focus || !canNavigate()) return;
+      await onPhone(serial, 'shell', 'input', 'swipe', ...action.swipe.map(String), '350');
+      Object.assign(scan, action.next);
+      return;
+    }
+    target = action.target;
+    if (!target) {
+      Object.assign(scan, action.next);
+      return;
+    }
+    const latest =
+      initial.frame && (await timing.measure('historyFrame', () => screenshot(serial).catch(() => undefined)));
+    const unchanged = await timing.measure('historyVerify', () =>
+      depositUnchanged(serial, initial, latest, canNavigate, timing, () => historyRegion(history, target, bounds)),
+    );
+    if (!unchanged || !canNavigate()) {
+      scan.fastRetry = true;
+      return;
+    }
+    const detail = await timing.measure('openDetail', async () => {
+      await onPhone(serial, 'shell', 'input', 'tap', String(target.x), String(target.y));
+      Object.assign(scan, action.next);
+      return waitForKPayScreen(serial, [RECEIPT_ACTIVITY], shouldCapture);
+    });
+    if (!detail) return;
+    view = await timing.measure('receiptRead', () => depositView(serial, detail, shouldCapture, batch.quick, timing));
+    if (!view) return;
   }
   if (!view.focus.endsWith(RECEIPT_ACTIVITY)) return;
+  if (!batch.rows.length) return;
   const fields = receiptFields(view.xml);
+  let verifiedImage = false;
   try {
     if (!fields) return;
     const historyVerified = Boolean(
@@ -1178,17 +1308,36 @@ async function capturePendingReceipt(serial, pending, shouldCapture, canReturn =
       if (alert) matches.push(alert);
     }
     if (matches.length !== 1 || (target && matches[0].id !== target.id)) return;
-    const png = await captureReceiptImage(serial, view, shouldCapture);
-    if (png) return { id: matches[0].id, fields, png, historyVerified };
+    if (!shouldCapture()) return;
+    const png = await timing.measure('screenshot', () => screenshot(serial));
+    const checked = historyVerified ? view : { ...view, frame: undefined, missing: 'no-history-match' };
+    const unchanged = await timing.measure('receiptVerify', () =>
+      depositUnchanged(serial, checked, png, shouldCapture, timing, () =>
+        receiptRegion(screenNodes(view.xml), fields, bounds),
+      ),
+    );
+    if (unchanged) {
+      verifiedImage = true;
+      return { id: matches[0].id, fields, png, historyVerified };
+    }
   } finally {
-    if (fields && canReturn()) {
-      // Return only from the same readable receipt; the operator may have navigated elsewhere.
-      const current = await hierarchy(serial).catch(() => undefined);
-      if (current?.focus === view.focus && current.xml === view.xml && canReturn()) {
+    if (fields && shouldCapture()) {
+      // Recheck focus before Back. A rejected receipt still needs a full comparison.
+      const endReturn = timing.start('return');
+      const current = verifiedImage
+        ? view
+        : await depositHierarchy(serial, view.focus, shouldCapture, timing).catch(() => undefined);
+      if (
+        current?.xml === view.xml &&
+        current.focus === view.focus &&
+        (await unlockedFocus(serial).catch(() => undefined)) === view.focus &&
+        shouldCapture()
+      ) {
         await onPhone(serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK')
           .then(() => waitForKPayScreen(serial, [HISTORY_ACTIVITY, HOME_ACTIVITY], shouldCapture))
           .catch(() => {});
       }
+      endReturn();
     }
   }
 }
